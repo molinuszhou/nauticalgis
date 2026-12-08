@@ -1,0 +1,11 @@
+{
+  "routes": [
+    { "path": "/", "title": "运行总览与监控中心 - 海图数据发布系统" },
+    { "path": "/datasets", "title": "海图数据管理中心 - 海图数据发布系统" },
+    { "path": "/services", "title": "WebGIS 服务发布与 S-52 样式编排 - 海图数据发布系统" },
+    { "path": "/tiles", "title": "瓦片金字塔与切片引擎 - 海图数据发布系统" },
+    { "path": "/preview", "title": "交互式 WebGIS 海图预览工作台 - 海图数据发布系统" },
+    { "path": "/integrate", "title": "多端 WebGIS 接入指南与在线调试器 - 海图数据发布系统" },
+    { "path": "/security", "title": "API 密钥与审计日志 - 海图数据发布系统" }
+  ]
+}

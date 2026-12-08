@@ -1,43 +1,52 @@
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import NotFound from "@/pages/NotFound";
+import { Loader2 } from "lucide-react";
+import { lazy, Suspense } from "react";
 import { Route, Switch } from "wouter";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { ThemeProvider } from "./contexts/ThemeContext";
-import Home from "./pages/Home";
+import Overview from "./pages/Overview";
 
-// NOTE: About pages
-// - When the app has many pages, lazy-load them instead of importing each one above:
-//   `const Foo = lazy(() => import("./pages/Foo"))`, and wrap `<Switch>` in `<Suspense>`
-// - A page imported above is fetched on every load, and Preview requests each source file
-//   separately, so the number of requests grows with the number of pages
+const Datasets = lazy(() => import("./pages/Datasets"));
+const Services = lazy(() => import("./pages/Services"));
+const Tiles = lazy(() => import("./pages/Tiles"));
+const Preview = lazy(() => import("./pages/Preview"));
+const Integrate = lazy(() => import("./pages/Integrate"));
+const Security = lazy(() => import("./pages/Security"));
 
-function Router() {
-  // make sure to consider if you need authentication for certain routes
+function PageLoader() {
   return (
-    <Switch>
-      <Route path={"/"} component={Home} />
-      <Route path={"/404"} component={NotFound} />
-      {/* Final fallback route */}
-      <Route component={NotFound} />
-    </Switch>
+    <div className="min-h-screen bg-background flex items-center justify-center">
+      <Loader2 className="w-7 h-7 animate-spin text-sky-400" />
+    </div>
   );
 }
 
-// NOTE: About Theme
-// - First choose a default theme according to your design style (dark or light bg), than change color palette in index.css
-//   to keep consistent foreground/background color across components
-// - If you want to make theme switchable, pass `switchable` ThemeProvider and use `useTheme` hook
+function Router() {
+  return (
+    <Suspense fallback={<PageLoader />}>
+      <Switch>
+        <Route path={"/"} component={Overview} />
+        <Route path={"/datasets"} component={Datasets} />
+        <Route path={"/services"} component={Services} />
+        <Route path={"/tiles"} component={Tiles} />
+        <Route path={"/preview"} component={Preview} />
+        <Route path={"/integrate"} component={Integrate} />
+        <Route path={"/security"} component={Security} />
+        <Route path={"/404"} component={NotFound} />
+        <Route component={NotFound} />
+      </Switch>
+    </Suspense>
+  );
+}
 
 function App() {
   return (
     <ErrorBoundary>
-      <ThemeProvider
-        defaultTheme="light"
-        // switchable
-      >
+      <ThemeProvider defaultTheme="dark">
         <TooltipProvider>
-          <Toaster />
+          <Toaster richColors theme="dark" />
           <Router />
         </TooltipProvider>
       </ThemeProvider>
