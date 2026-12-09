@@ -2,10 +2,12 @@ import { AppShell } from "@/components/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { startLogin } from "@/const";
 import { trpc } from "@/lib/trpc";
 import { formatBytes } from "@shared/nautical";
 import {
   Activity,
+  AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
   Clock,
@@ -16,7 +18,9 @@ import {
   HardDrive,
   Layers,
   Loader2,
+  Lock,
   Map as MapIcon,
+  RefreshCw,
   ShieldCheck,
   Zap,
 } from "lucide-react";
@@ -32,12 +36,31 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { toast } from "sonner";
 import { Link } from "wouter";
 
 export default function Overview() {
-  const { data, isLoading, refetch } = trpc.dashboard.overview.useQuery(undefined, {
+  const { data, isLoading, isError, error, refetch } = trpc.dashboard.overview.useQuery(undefined, {
     refetchInterval: 15_000,
+    retry: 1,
   });
+
+  if (isError) {
+    return (
+      <AppShell>
+        <div className="h-[60vh] flex flex-col items-center justify-center gap-3 text-center px-4">
+          <AlertTriangle className="w-8 h-8 text-rose-400" />
+          <p className="text-sm font-medium text-foreground">监控数据加载失败</p>
+          <p className="text-xs text-muted-foreground max-w-md">
+            {error?.message || "无法连接至后端服务，请检查数据库连接与服务状态。"}
+          </p>
+          <Button size="sm" variant="outline" onClick={() => void refetch()}>
+            <RefreshCw className="w-3.5 h-3.5 mr-1.5" /> 重新加载
+          </Button>
+        </div>
+      </AppShell>
+    );
+  }
 
   if (isLoading || !data) {
     return (
@@ -50,7 +73,12 @@ export default function Overview() {
     );
   }
 
-  const { kpis, protocolStats, hourlyTrend, recentJobs, recentAudits } = data;
+  const { kpis, protocolStats, hourlyTrend, recentJobs, recentAudits, isAdmin } = data;
+
+  const latencyDisplay =
+    kpis.p50LatencyMs !== null && kpis.p95LatencyMs !== null
+      ? `${kpis.p50LatencyMs} / ${kpis.p95LatencyMs} ms`
+      : "—";
 
   const kpiCards = [
     {
@@ -80,7 +108,7 @@ export default function Overview() {
     {
       label: "累计服务调用量",
       value: kpis.totalRequestsAll.toLocaleString(),
-      sub: `近 24 小时采样 ${kpis.requests24h} 次`,
+      sub: `近 24 小时实测 ${kpis.requests24h.toLocaleString()} 次`,
       icon: Activity,
       accent: "text-indigo-400",
       bg: "bg-indigo-500/10 border-indigo-500/25",
@@ -95,7 +123,7 @@ export default function Overview() {
     },
     {
       label: "响应耗时 (P50 / P95)",
-      value: `${kpis.p50LatencyMs} / ${kpis.p95LatencyMs} ms`,
+      value: latencyDisplay,
       sub: `活跃 API 密钥 ${kpis.activeApiKeyCount} 个`,
       icon: Gauge,
       accent: "text-purple-400",
@@ -111,7 +139,7 @@ export default function Overview() {
           <div className="space-y-1">
             <div className="flex items-center gap-2">
               <Badge className="bg-sky-500/15 text-sky-300 border-sky-500/40 font-mono text-[11px]">
-                IHO S-57 / S-52 ENGINE v2.4
+                IHO S-100 / S-57 / S-52 ENGINE v2.5
               </Badge>
               <Badge variant="outline" className="border-emerald-500/40 text-emerald-400 text-[11px]">
                 OGC 全协议就绪
@@ -121,7 +149,7 @@ export default function Overview() {
               海图数据发布与 WebGIS 服务运行中心
             </h2>
             <p className="text-xs sm:text-sm text-muted-foreground">
-              统一纳管 S-57 ENC、GeoTIFF、MBTiles 与 GeoJSON 多源海图，实时发布标准 WMS、WMTS、XYZ/TMS 瓦片金字塔与 WFS 矢量服务。
+              统一纳管 IHO S-100（S-101/S-102/S-104/S-111/S-122/S-124）、S-57 ENC、GeoTIFF、MBTiles 与 GeoJSON 多源海图，实时发布标准 WMS、WMTS、XYZ/TMS 瓦片金字塔与 WFS 矢量服务。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -360,34 +388,59 @@ export default function Overview() {
               </Button>
             </CardHeader>
             <CardContent className="space-y-2.5">
-              {recentAudits.slice(0, 6).map(log => (
-                <div
-                  key={log.id}
-                  className="flex items-start gap-3 rounded-lg border border-border/70 bg-secondary/35 px-3 py-2.5 text-xs"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5 text-cyan-400 mt-0.5 shrink-0" />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium text-foreground truncate">
-                        {log.targetName}
-                      </span>
-                      <span className="text-[10px] font-mono text-muted-foreground shrink-0 flex items-center gap-1">
-                        <Clock className="w-2.5 h-2.5" />
-                        {new Date(log.createdAt).toLocaleString("zh-CN", {
-                          month: "2-digit",
-                          day: "2-digit",
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-muted-foreground mt-0.5 line-clamp-1">
-                      <span className="font-mono text-sky-300/90 mr-1.5">[{log.action}]</span>
-                      {log.details}
-                    </p>
-                  </div>
+              {!isAdmin ? (
+                <div className="py-8 flex flex-col items-center justify-center gap-2.5 text-center rounded-lg border border-dashed border-border bg-secondary/20 px-4">
+                  <Lock className="w-5 h-5 text-amber-400" />
+                  <p className="text-xs text-muted-foreground">
+                    运维审计日志仅对已登录的管理员账号开放，以防止内部操作轨迹泄露。
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs"
+                    onClick={() => {
+                      try {
+                        startLogin();
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : "未配置登录入口");
+                      }
+                    }}
+                  >
+                    登录管理员账号
+                  </Button>
                 </div>
-              ))}
+              ) : recentAudits.length === 0 ? (
+                <div className="text-xs text-muted-foreground py-6 text-center">暂无审计记录</div>
+              ) : (
+                recentAudits.slice(0, 6).map(log => (
+                  <div
+                    key={log.id}
+                    className="flex items-start gap-3 rounded-lg border border-border/70 bg-secondary/35 px-3 py-2.5 text-xs"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 text-cyan-400 mt-0.5 shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-foreground truncate">
+                          {log.targetName}
+                        </span>
+                        <span className="text-[10px] font-mono text-muted-foreground shrink-0 flex items-center gap-1">
+                          <Clock className="w-2.5 h-2.5" />
+                          {new Date(log.createdAt).toLocaleString("zh-CN", {
+                            month: "2-digit",
+                            day: "2-digit",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground mt-0.5 line-clamp-1">
+                        <span className="font-mono text-sky-300/90 mr-1.5">[{log.action}]</span>
+                        {log.details}
+                      </p>
+                    </div>
+                  </div>
+                ))
+              )}
             </CardContent>
           </Card>
         </div>

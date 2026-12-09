@@ -142,26 +142,64 @@ export function parseWmsBboxTo4326(
   crs: string,
   version: string
 ): BBox | null {
-  const parts = bboxStr.split(",").map(v => Number(v.trim()));
+  const rawParts = bboxStr.split(",").map(v => v.trim());
+  if (rawParts.length !== 4 || rawParts.some(v => v.length === 0)) return null;
+  const parts = rawParts.map(v => Number(v));
   if (parts.length !== 4 || parts.some(v => !Number.isFinite(v))) return null;
 
   const upperCrs = crs.toUpperCase();
   if (upperCrs === "EPSG:3857" || upperCrs === "EPSG:900913") {
+    if (
+      parts[0] >= parts[2] ||
+      parts[1] >= parts[3] ||
+      Math.abs(parts[0]) > MAX_MERCATOR * 1.05 ||
+      Math.abs(parts[2]) > MAX_MERCATOR * 1.05 ||
+      Math.abs(parts[1]) > MAX_MERCATOR * 1.05 ||
+      Math.abs(parts[3]) > MAX_MERCATOR * 1.05
+    ) {
+      return null;
+    }
     const [minLon, minLat] = mercatorToLonLat(parts[0], parts[1]);
     const [maxLon, maxLat] = mercatorToLonLat(parts[2], parts[3]);
+    if (!Number.isFinite(minLon) || !Number.isFinite(minLat) || !Number.isFinite(maxLon) || !Number.isFinite(maxLat)) {
+      return null;
+    }
     return [minLon, minLat, maxLon, maxLat];
   }
 
   if (upperCrs === "EPSG:4326" && version.startsWith("1.3")) {
     // OGC WMS 1.3.0 specifies EPSG:4326 axis order as lat,lon (minY,minX,maxY,maxX)
-    // Guard: if parts[0] or parts[2] exceeds +/-90, caller accidentally sent lon,lat
-    if (Math.abs(parts[0]) <= 90 && Math.abs(parts[2]) <= 90) {
-      return [parts[1], parts[0], parts[3], parts[2]];
+    const [minLat, minLon, maxLat, maxLon] = parts;
+    if (
+      minLon >= maxLon ||
+      minLat >= maxLat ||
+      minLon < -180 ||
+      maxLon > 180 ||
+      minLat < -90 ||
+      maxLat > 90
+    ) {
+      return null;
     }
-    return [parts[0], parts[1], parts[2], parts[3]];
+    return [minLon, minLat, maxLon, maxLat];
   }
 
-  return [parts[0], parts[1], parts[2], parts[3]];
+  if (upperCrs === "EPSG:4326" || upperCrs === "CRS:84" || upperCrs === "OGC:CRS84") {
+    const [minLon, minLat, maxLon, maxLat] = parts;
+    if (
+      minLon >= maxLon ||
+      minLat >= maxLat ||
+      minLon < -180 ||
+      maxLon > 180 ||
+      minLat < -90 ||
+      maxLat > 90
+    ) {
+      return null;
+    }
+    return [minLon, minLat, maxLon, maxLat];
+  }
+
+  // Reject unsupported CRS values instead of silently passing raw numbers through
+  return null;
 }
 
 export function bboxesIntersect(a: BBox, b: BBox): boolean {
@@ -180,6 +218,15 @@ export function pointInRing(lon: number, lat: number, ring: number[][]): boolean
     if (intersect) inside = !inside;
   }
   return inside;
+}
+
+export function pointInPolygonRings(lon: number, lat: number, rings: number[][][]): boolean {
+  if (rings.length === 0 || !pointInRing(lon, lat, rings[0])) return false;
+  // Exclude interior rings (holes)
+  for (let i = 1; i < rings.length; i++) {
+    if (pointInRing(lon, lat, rings[i])) return false;
+  }
+  return true;
 }
 
 export function distancePointToSegment(
@@ -203,7 +250,8 @@ export function queryFeaturesAtPoint(
   features: ChartFeature[],
   lon: number,
   lat: number,
-  toleranceDeg: number
+  toleranceDeg: number,
+  maxFeatures = 12
 ): ChartFeature[] {
   const pointHits: Array<{ feature: ChartFeature; dist: number }> = [];
   const lineHits: Array<{ feature: ChartFeature; dist: number }> = [];
@@ -246,13 +294,13 @@ export function queryFeaturesAtPoint(
       }
     } else if (geom.type === "Polygon") {
       const rings = geom.coordinates as number[][][];
-      if (rings.length > 0 && pointInRing(lon, lat, rings[0])) {
+      if (pointInPolygonRings(lon, lat, rings)) {
         polyHits.push(f);
       }
     } else if (geom.type === "MultiPolygon") {
       const polys = geom.coordinates as number[][][][];
       for (const poly of polys) {
-        if (poly.length > 0 && pointInRing(lon, lat, poly[0])) {
+        if (pointInPolygonRings(lon, lat, poly)) {
           polyHits.push(f);
           break;
         }
@@ -268,7 +316,7 @@ export function queryFeaturesAtPoint(
     ...pointHits.map(h => h.feature),
     ...lineHits.map(h => h.feature),
     ...polyHits,
-  ].slice(0, 12);
+  ].slice(0, Math.max(1, Math.min(100, Math.floor(maxFeatures))));
 }
 
 export function computeGeometryBbox(geometry: {
@@ -280,19 +328,22 @@ export function computeGeometryBbox(geometry: {
   let maxLon = -Infinity;
   let maxLat = -Infinity;
 
-  const visit = (c: unknown) => {
+  const visit = (c: unknown, depth: number) => {
+    if (depth > 16) return;
     if (!Array.isArray(c)) return;
     if (typeof c[0] === "number" && typeof c[1] === "number") {
-      if (c[0] < minLon) minLon = c[0];
-      if (c[0] > maxLon) maxLon = c[0];
-      if (c[1] < minLat) minLat = c[1];
-      if (c[1] > maxLat) maxLat = c[1];
+      if (Number.isFinite(c[0]) && Number.isFinite(c[1])) {
+        if (c[0] < minLon) minLon = c[0];
+        if (c[0] > maxLon) maxLon = c[0];
+        if (c[1] < minLat) minLat = c[1];
+        if (c[1] > maxLat) maxLat = c[1];
+      }
     } else {
-      for (const item of c) visit(item);
+      for (const item of c) visit(item, depth + 1);
     }
   };
 
-  visit(geometry.coordinates);
+  visit(geometry.coordinates, 0);
   if (!Number.isFinite(minLon)) return [0, 0, 0, 0];
   return [minLon, minLat, maxLon, maxLat];
 }

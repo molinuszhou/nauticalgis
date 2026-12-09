@@ -28,6 +28,9 @@ function createDb(uri: string) {
     // mysql2 closes idle connections only when maxIdle is below connectionLimit.
     maxIdle: 5,
     idleTimeout: IDLE_TIMEOUT_MS,
+    waitForConnections: true,
+    queueLimit: 50,
+    connectTimeout: 10_000,
   });
 
   // Retry a read once on another connection when its connection was lost.
@@ -45,22 +48,46 @@ function createDb(uri: string) {
     Object.assign(pool, { [method]: runWithRetry });
   }
 
-  return drizzle(pool);
+  return { db: drizzle(pool), pool };
 }
 
-let _db: ReturnType<typeof createDb> | null = null;
+let _db: ReturnType<typeof createDb>["db"] | null = null;
+let _pool: mysql.Pool | null = null;
 
 // Lazily create the drizzle instance so local tooling can run without a DB.
 export async function getDb() {
   if (!_db && process.env.DATABASE_URL) {
     try {
-      _db = createDb(process.env.DATABASE_URL);
+      const created = createDb(process.env.DATABASE_URL);
+      _db = created.db;
+      _pool = created.pool;
     } catch (error) {
       console.warn("[Database] Failed to connect:", error);
       _db = null;
+      _pool = null;
     }
   }
   return _db;
+}
+
+export async function checkDbReady(): Promise<boolean> {
+  await getDb();
+  if (!_pool) return false;
+  try {
+    await _pool.query({ sql: "SELECT 1", timeout: 3000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function closeDbPool(): Promise<void> {
+  const pool = _pool;
+  _pool = null;
+  _db = null;
+  if (pool) {
+    await pool.end().catch(() => undefined);
+  }
 }
 
 export async function upsertUser(user: InsertUser): Promise<void> {

@@ -3,13 +3,20 @@ import h5wasm from "h5wasm";
 import JSZip from "jszip";
 import { ALL_S57_LAYER_CODES } from "../shared/nautical";
 import {
+  buildOwsExceptionXml,
   buildTileJson,
   buildTmsResourceXml,
   buildWfsCapabilitiesXml,
   buildWmsCapabilitiesXml,
+  buildWmsExceptionXml,
   buildWmtsCapabilitiesXml,
 } from "./gis/ogcXml";
-import { parseGeoJsonBuffer, parseGeoTiffBuffer, parseS57Buffer } from "./gis/parsers";
+import {
+  parseGeoJsonBuffer,
+  parseGeoTiffBuffer,
+  parseMbtilesBuffer,
+  parseS57Buffer,
+} from "./gis/parsers";
 import {
   enumerateTilesForBbox,
   lonLatToMercator,
@@ -19,7 +26,86 @@ import {
   tileXYZToBbox4326,
   tmsYToXyzY,
 } from "./gis/projections";
-import { renderChartPng } from "./gis/s52Renderer";
+import { renderChartPng, renderChartPngAsync } from "./gis/s52Renderer";
+import {
+  parseS100ExchangeSetZip,
+  parseS100GmlBuffer,
+  parseS100Hdf5Buffer,
+  parseS101Buffer,
+} from "./gis/s100Parser";
+
+/** Build a minimal valid little-endian GeoTIFF buffer with ModelPixelScale & ModelTiepoint tags */
+function buildGeoreferencedTiff(opts: {
+  width: number;
+  height: number;
+  originX: number;
+  originY: number;
+  scaleX: number;
+  scaleY: number;
+  includeGeoTags?: boolean;
+}): Buffer {
+  const includeGeo = opts.includeGeoTags !== false;
+  const tagCount = includeGeo ? 4 : 2;
+  const headerSize = 8;
+  const ifdSize = 2 + tagCount * 12 + 4;
+  const dataOffset = headerSize + ifdSize;
+  const buf = Buffer.alloc(dataOffset + 8 * 9);
+
+  buf.write("II", 0, "ascii");
+  buf.writeUInt16LE(42, 2);
+  buf.writeUInt32LE(headerSize, 4);
+
+  let pos = headerSize;
+  buf.writeUInt16LE(tagCount, pos);
+  pos += 2;
+
+  // Tag 256: ImageWidth
+  buf.writeUInt16LE(256, pos);
+  buf.writeUInt16LE(4, pos + 2);
+  buf.writeUInt32LE(1, pos + 4);
+  buf.writeUInt32LE(opts.width, pos + 8);
+  pos += 12;
+
+  // Tag 257: ImageLength
+  buf.writeUInt16LE(257, pos);
+  buf.writeUInt16LE(4, pos + 2);
+  buf.writeUInt32LE(1, pos + 4);
+  buf.writeUInt32LE(opts.height, pos + 8);
+  pos += 12;
+
+  if (includeGeo) {
+    const scaleOffset = dataOffset;
+    const tieOffset = dataOffset + 24;
+
+    // Tag 33550: ModelPixelScaleTag (3 doubles)
+    buf.writeUInt16LE(33550, pos);
+    buf.writeUInt16LE(12, pos + 2); // DOUBLE
+    buf.writeUInt32LE(3, pos + 4);
+    buf.writeUInt32LE(scaleOffset, pos + 8);
+    pos += 12;
+
+    // Tag 33922: ModelTiepointTag (6 doubles: i, j, k, x, y, z)
+    buf.writeUInt16LE(33922, pos);
+    buf.writeUInt16LE(12, pos + 2); // DOUBLE
+    buf.writeUInt32LE(6, pos + 4);
+    buf.writeUInt32LE(tieOffset, pos + 8);
+    pos += 12;
+
+    buf.writeDoubleLE(opts.scaleX, scaleOffset);
+    buf.writeDoubleLE(opts.scaleY, scaleOffset + 8);
+    buf.writeDoubleLE(0, scaleOffset + 16);
+
+    buf.writeDoubleLE(0, tieOffset);
+    buf.writeDoubleLE(0, tieOffset + 8);
+    buf.writeDoubleLE(0, tieOffset + 16);
+    buf.writeDoubleLE(opts.originX, tieOffset + 24);
+    buf.writeDoubleLE(opts.originY, tieOffset + 32);
+    buf.writeDoubleLE(0, tieOffset + 40);
+  }
+
+  buf.writeUInt32LE(0, pos); // next IFD = 0
+  return buf;
+}
 
 describe("Nautical GIS Projections & Tile Pyramid Math", () => {
   it("round-trips WGS84 <-> Web Mercator accurately", () => {
@@ -34,19 +120,28 @@ describe("Nautical GIS Projections & Tile Pyramid Math", () => {
     expect(tmsYToXyzY(0, 0)).toBe(0);
   });
 
-  it("handles WMS 1.3.0 EPSG:4326 lat/lon axis order vs EPSG:3857 meters", () => {
+  it("handles WMS 1.3.0 EPSG:4326 lat/lon axis order, CRS:84, EPSG:3857, and rejects invalid BBOX", () => {
     const bbox4326 = parseWmsBboxTo4326("30.85,121.35,31.55,122.45", "EPSG:4326", "1.3.0");
     expect(bbox4326).toEqual([121.35, 30.85, 122.45, 31.55]);
 
-    // Also verify non-Asia coordinates (e.g. Atlantic/Europe lat,lon order)
     const bboxEurope = parseWmsBboxTo4326("50,-5,52,-3", "EPSG:4326", "1.3.0");
     expect(bboxEurope).toEqual([-5, 50, -3, 52]);
+
+    const bboxCrs84 = parseWmsBboxTo4326("121.35,30.85,122.45,31.55", "CRS:84", "1.3.0");
+    expect(bboxCrs84).toEqual([121.35, 30.85, 122.45, 31.55]);
 
     const [x1, y1] = lonLatToMercator(121.35, 30.85);
     const [x2, y2] = lonLatToMercator(122.45, 31.55);
     const bbox3857 = parseWmsBboxTo4326(`${x1},${y1},${x2},${y2}`, "EPSG:3857", "1.3.0");
     expect(bbox3857?.[0]).toBeCloseTo(121.35, 3);
     expect(bbox3857?.[3]).toBeCloseTo(31.55, 3);
+
+    // Invalid / inverted / out-of-range / NaN BBOX must be rejected
+    expect(parseWmsBboxTo4326("122.45,30.85,121.35,31.55", "EPSG:4326", "1.1.1")).toBeNull();
+    expect(parseWmsBboxTo4326("-999,0,999,10", "EPSG:4326", "1.1.1")).toBeNull();
+    expect(parseWmsBboxTo4326("0,95,10,99", "EPSG:4326", "1.1.1")).toBeNull();
+    expect(parseWmsBboxTo4326("NaN,30,122,31", "EPSG:4326", "1.1.1")).toBeNull();
+    expect(parseWmsBboxTo4326("0,0,1e12,1e12", "EPSG:3857", "1.3.0")).toBeNull();
   });
 
   it("enumerates tiles for a coastal bbox cleanly", () => {
@@ -55,60 +150,114 @@ describe("Nautical GIS Projections & Tile Pyramid Math", () => {
     expect(est.totalEstimated).toBe(est.tiles.length);
   });
 
-  it("hits point and polygon features via queryFeaturesAtPoint", () => {
-    const hits = queryFeaturesAtPoint(
-      [
-        {
-          id: 1,
-          datasetId: 1,
-          layerCode: "LIGHTS",
-          featureUid: "LT_1",
-          name: "佘山灯塔",
-          geometryType: "Point",
-          geometry: { type: "Point", coordinates: [122.238, 31.422] },
-          properties: { OBJL: "LIGHTS", LITCHR: "Fl(2) 12s" },
-          minLon: 122.238,
-          minLat: 31.422,
-          maxLon: 122.238,
-          maxLat: 31.422,
-        },
-      ],
-      122.24,
-      31.421,
-      0.01
-    );
-    expect(hits).toHaveLength(1);
-    expect(hits[0].layerCode).toBe("LIGHTS");
+  it("hits point and polygon features while respecting interior polygon holes", () => {
+    const donutPolygon = {
+      id: 2,
+      datasetId: 1,
+      layerCode: "DEPARE",
+      featureUid: "DEP_DONUT",
+      name: "带岛屿孔洞水深区",
+      geometryType: "Polygon" as const,
+      geometry: {
+        type: "Polygon" as const,
+        coordinates: [
+          [
+            [121.0, 31.0],
+            [122.0, 31.0],
+            [122.0, 32.0],
+            [121.0, 32.0],
+            [121.0, 31.0],
+          ],
+          // Interior hole around (121.5, 31.5)
+          [
+            [121.4, 31.4],
+            [121.6, 31.4],
+            [121.6, 31.6],
+            [121.4, 31.6],
+            [121.4, 31.4],
+          ],
+        ],
+      },
+      properties: { OBJL: "DEPARE", DRVAL1: 10 },
+      minLon: 121.0,
+      minLat: 31.0,
+      maxLon: 122.0,
+      maxLat: 32.0,
+    };
+
+    const lightPoint = {
+      id: 1,
+      datasetId: 1,
+      layerCode: "LIGHTS",
+      featureUid: "LT_1",
+      name: "佘山灯塔",
+      geometryType: "Point" as const,
+      geometry: { type: "Point" as const, coordinates: [122.238, 31.422] },
+      properties: { OBJL: "LIGHTS", LITCHR: "Fl(2) 12s" },
+      minLon: 122.238,
+      minLat: 31.422,
+      maxLon: 122.238,
+      maxLat: 31.422,
+    };
+
+    // Hit point
+    const ptHits = queryFeaturesAtPoint([lightPoint, donutPolygon], 122.24, 31.421, 0.01);
+    expect(ptHits).toHaveLength(1);
+    expect(ptHits[0].layerCode).toBe("LIGHTS");
+
+    // Hit outer ring of donut
+    const ringHits = queryFeaturesAtPoint([donutPolygon], 121.15, 31.15, 0.01);
+    expect(ringHits).toHaveLength(1);
+
+    // Must NOT hit inside interior hole!
+    const holeHits = queryFeaturesAtPoint([donutPolygon], 121.5, 31.5, 0.01);
+    expect(holeHits).toHaveLength(0);
   });
 });
 
 describe("S-52 Server-Side PNG Tile Renderer", () => {
-  it("renders valid PNG images for day, dusk, and night palettes", () => {
+  it("renders valid PNG images synchronously and asynchronously for day, dusk, and night palettes including drying heights", async () => {
     const bbox = tileXYZToBbox4326(9, 429, 208);
+    const features = [
+      {
+        id: 1,
+        datasetId: 1,
+        layerCode: "SOUNDG",
+        featureUid: "S1",
+        name: "12.4m",
+        geometryType: "Point" as const,
+        geometry: { type: "Point" as const, coordinates: [121.95, 31.2] },
+        properties: { VALSOU: 12.4 },
+        minLon: 121.95,
+        minLat: 31.2,
+        maxLon: 121.95,
+        maxLat: 31.2,
+      },
+      {
+        id: 2,
+        datasetId: 1,
+        layerCode: "SOUNDG",
+        featureUid: "S2_DRY",
+        name: "-1.2m",
+        geometryType: "Point" as const,
+        geometry: { type: "Point" as const, coordinates: [121.98, 31.22] },
+        properties: { VALSOU: -1.2 },
+        minLon: 121.98,
+        minLat: 31.22,
+        maxLon: 121.98,
+        maxLat: 31.22,
+      },
+    ];
+
     for (const palette of ["day", "dusk", "night"] as const) {
-      const png = renderChartPng({
+      const input = {
         bbox4326: bbox,
         width: 256,
         height: 256,
-        crs: "EPSG:3857",
+        crs: "EPSG:3857" as const,
         transparent: true,
-        datasetBbox: [121.35, 30.85, 122.45, 31.55],
-        features: [
-          {
-            id: 1,
-            datasetId: 1,
-            layerCode: "SOUNDG",
-            featureUid: "S1",
-            name: "12.4m",
-            geometryType: "Point",
-            geometry: { type: "Point", coordinates: [121.95, 31.2] },
-            properties: { VALSOU: 12.4 },
-            minLon: 121.95,
-            minLat: 31.2,
-            maxLon: 121.95,
-            maxLat: 31.2,
-          },
-        ],
+        datasetBbox: [121.35, 30.85, 122.45, 31.55] as [number, number, number, number],
+        features,
         options: {
           palette,
           safetyContour: 10,
@@ -120,19 +269,23 @@ describe("S-52 Server-Side PNG Tile Renderer", () => {
           enabledLayers: ALL_S57_LAYER_CODES,
         },
         zoomHint: 9,
-      });
-      // PNG file signature: 89 50 4E 47
+      };
+      const png = renderChartPng(input);
       expect(png[0]).toBe(0x89);
       expect(png[1]).toBe(0x50);
       expect(png[2]).toBe(0x4e);
       expect(png[3]).toBe(0x47);
       expect(png.length).toBeGreaterThan(200);
+
+      const asyncPng = await renderChartPngAsync(input);
+      expect(asyncPng[0]).toBe(0x89);
+      expect(asyncPng.length).toBeGreaterThan(200);
     }
   });
 });
 
 describe("Multi-Format Parsers & OGC Capabilities Generators", () => {
-  it("parses GeoJSON nautical feature collection", () => {
+  it("parses GeoJSON nautical feature collection and rejects invalid GeoJSON", () => {
     const sample = JSON.stringify({
       type: "FeatureCollection",
       name: "CN409901",
@@ -160,34 +313,80 @@ describe("Multi-Format Parsers & OGC Capabilities Generators", () => {
     expect(parsed.features).toHaveLength(3);
     expect(parsed.layerSummary.LIGHTS).toBe(1);
     expect(parsed.layerSummary.SOUNDG).toBe(2);
+
+    expect(() => parseGeoJsonBuffer(Buffer.from("not json", "utf-8"), "bad.geojson")).toThrow();
+    expect(() =>
+      parseGeoJsonBuffer(Buffer.from('{"type":"FeatureCollection","features":[]}', "utf-8"), "empty.geojson")
+    ).toThrow();
   });
 
-  it("parses S-57 ISO 8211 header & GeoTIFF IFD", () => {
-    const s57Buf = Buffer.from("001203L 010000024   4504DSID CN405512 DSPM CSCL=25000 EDTN=2 UPDN=1");
-    const s57 = parseS57Buffer(s57Buf, "CN405512.000");
-    expect(s57.code).toBe("CN405512");
-    expect(s57.compilationScale).toBe(25000);
+  it("parses georeferenced GeoTIFF (EPSG:4326 and EPSG:3857) and strictly rejects unreferenced TIFF / invalid magic bytes", () => {
+    const tiff4326 = buildGeoreferencedTiff({
+      width: 2048,
+      height: 1024,
+      originX: 121.0,
+      originY: 32.0,
+      scaleX: 0.0005,
+      scaleY: 0.0005,
+      includeGeoTags: true,
+    });
+    const parsed4326 = parseGeoTiffBuffer(tiff4326, "chart_4326.tif");
+    expect(parsed4326.format).toBe("GeoTIFF");
+    expect(parsed4326.bbox[0]).toBeCloseTo(121.0, 4);
+    expect(parsed4326.bbox[3]).toBeCloseTo(32.0, 4);
+    expect(parsed4326.parsedNotes[0]).toContain("2048 × 1024");
 
-    // Minimal valid little-endian TIFF header
-    const tiff = Buffer.alloc(64);
-    tiff.write("II", 0, "ascii");
-    tiff.writeUInt16LE(42, 2);
-    tiff.writeUInt32LE(8, 4);
-    tiff.writeUInt16LE(2, 8); // 2 tags
-    tiff.writeUInt16LE(256, 10); // ImageWidth
-    tiff.writeUInt16LE(4, 12);
-    tiff.writeUInt32LE(1, 14);
-    tiff.writeUInt32LE(2048, 18);
-    tiff.writeUInt16LE(257, 22); // ImageLength
-    tiff.writeUInt16LE(4, 24);
-    tiff.writeUInt32LE(1, 26);
-    tiff.writeUInt32LE(1024, 30);
-    const parsedTiff = parseGeoTiffBuffer(tiff, "chart.tif");
-    expect(parsedTiff.format).toBe("GeoTIFF");
-    expect(parsedTiff.parsedNotes[0]).toContain("2048 × 1024");
+    // EPSG:3857 tiepoint conversion
+    const [mx, my] = lonLatToMercator(121.5, 31.5);
+    const tiff3857 = buildGeoreferencedTiff({
+      width: 1000,
+      height: 1000,
+      originX: mx,
+      originY: my,
+      scaleX: 50,
+      scaleY: 50,
+      includeGeoTags: true,
+    });
+    const parsed3857 = parseGeoTiffBuffer(tiff3857, "chart_3857.tif");
+    expect(parsed3857.bbox[0]).toBeCloseTo(121.5, 2);
+    expect(parsed3857.bbox[3]).toBeCloseTo(31.5, 2);
+
+    // Unreferenced TIFF must be rejected (no Shanghai fallback!)
+    const unrefTiff = buildGeoreferencedTiff({
+      width: 512,
+      height: 512,
+      originX: 0,
+      originY: 0,
+      scaleX: 0,
+      scaleY: 0,
+      includeGeoTags: false,
+    });
+    expect(() => parseGeoTiffBuffer(unrefTiff, "plain_photo.tif")).toThrow();
+
+    // Non-TIFF bytes must be rejected
+    expect(() => parseGeoTiffBuffer(Buffer.from("HELLO WORLD"), "fake.tif")).toThrow();
   });
 
-  it("builds valid OGC WMS, WMTS, WFS, TMS XML and TileJSON 3.0 documents", () => {
+  it("strictly rejects non-ISO8211 / synthetic S-57, S-101, and invalid MBTiles files without fabricating chart data", async () => {
+    expect(() => parseS57Buffer(Buffer.from("not an iso 8211 file"), "fake.000")).toThrow();
+    expect(() =>
+      parseS57Buffer(
+        Buffer.from("001203L 010000024   4504DSID CN405512 DSPM CSCL=25000 EDTN=2 UPDN=1"),
+        "CN405512.000"
+      )
+    ).toThrow();
+    expect(() =>
+      parseS101Buffer(
+        Buffer.from("001203L 010000024   4504DSID INT.IHO.S-101 101CN402101"),
+        "101CN402101.000"
+      )
+    ).toThrow();
+    await expect(
+      parseMbtilesBuffer(Buffer.from("not sqlite data"), "fake.mbtiles")
+    ).rejects.toThrow();
+  });
+
+  it("builds valid OGC WMS, WMTS (CRS84 URN), WFS, TMS XML, TileJSON 3.0, and escaped OGC XML exceptions", () => {
     const mockDataset = {
       id: 1,
       code: "CN402101",
@@ -254,11 +453,11 @@ describe("Multi-Format Parsers & OGC Capabilities Generators", () => {
 
     const baseUrl = "https://charts.example.com";
     expect(buildWmsCapabilitiesXml(mockService, mockDataset, baseUrl, "1.3.0")).toContain(
-      "<WMS_Capabilities version=\"1.3.0\""
+      '<WMS_Capabilities version="1.3.0"'
     );
-    expect(buildWmtsCapabilitiesXml(mockService, mockDataset, baseUrl)).toContain(
-      "WebMercatorQuad"
-    );
+    const wmtsXml = buildWmtsCapabilitiesXml(mockService, mockDataset, baseUrl);
+    expect(wmtsXml).toContain("WebMercatorQuad");
+    expect(wmtsXml).toContain("urn:ogc:def:crs:OGC:1.3:CRS84");
     expect(buildTmsResourceXml(mockService, mockDataset, baseUrl)).toContain("<TileMap");
     expect(buildWfsCapabilitiesXml(mockService, mockDataset, baseUrl)).toContain(
       "wfs:WFS_Capabilities"
@@ -266,13 +465,19 @@ describe("Multi-Format Parsers & OGC Capabilities Generators", () => {
     const tj = buildTileJson(mockService, mockDataset, baseUrl);
     expect(tj.tilejson).toBe("3.0.0");
     expect(tj.tiles[0]).toContain("/api/gis/xyz/shanghai-enc/{z}/{x}/{y}.png");
-    const tjPriv = buildTileJson(mockService, mockDataset, baseUrl, "cp_live_test");
-    expect(tjPriv.tiles[0]).toContain("?api_key=cp_live_test");
+
+    // Escaped OGC exceptions
+    const wmsEx = buildWmsExceptionXml("InvalidParameterValue", "Bad <bbox> & \"param\"", "1.3.0");
+    expect(wmsEx).toContain("ServiceExceptionReport");
+    expect(wmsEx).toContain("&lt;bbox&gt; &amp; &quot;param&quot;");
+    const owsEx = buildOwsExceptionXml("InvalidParameterValue", "Bad <tile>", "TILECOL");
+    expect(owsEx).toContain("ows:ExceptionReport");
+    expect(owsEx).toContain("&lt;tile&gt;");
   });
 });
 
-describe("IHO S-100 Multi-Encoding Support (HDF5, GML, S-101, Exchange Set ZIP)", () => {
-  it("parses real S-102 HDF5 bathymetry coverage into BATHYG cells and SOUNDG points", async () => {
+describe("IHO S-100 Multi-Encoding Support (HDF5, GML, Exchange Set ZIP)", () => {
+  it("parses real S-102 HDF5 preserving negative drying heights and shoalest conservative downsampling", async () => {
     const mod = await h5wasm.ready;
     const vpath = `/test_s102_${Date.now()}.h5`;
     const f = new h5wasm.File(vpath, "w");
@@ -285,30 +490,60 @@ describe("IHO S-100 Multi-Encoding Support (HDF5, GML, S-101, Exchange Set ZIP)"
     f.create_attribute("verticalDatum", "MLLW");
     const grp = f.create_group("BathymetryCoverage");
     const sub = grp.create_group("Group_001");
+    // 60x60 grid triggers conservative downsampling (max 28x28) — plant a shallow shoal (-1.5m drying rock!)
+    const rows = 60;
+    const cols = 60;
+    const grid = new Float32Array(rows * cols).fill(24.0);
+    grid[0] = -1.5; // drying height must be preserved!
+    grid[rows * cols - 1] = 2.1; // shallow hazard must win over 24.0m neighbors!
     sub.create_dataset({
       name: "values",
-      data: new Float32Array([
-        5.2, 8.4, 12.6, 15.1,
-        6.1, 10.2, 14.8, 18.0,
-        7.5, 11.4, 16.2, 20.5,
-        9.0, 13.0, 17.5, 22.1,
-      ]),
-      shape: [4, 4],
+      data: grid,
+      shape: [rows, cols],
     });
     f.close();
     const bytes = Buffer.from(mod.FS.readFile(vpath));
     mod.FS.unlink(vpath);
 
-    const parsed = await parseS100Hdf5Buffer(bytes, "102CN00TEST.h5");
+    const parsed = await parseS100Hdf5Buffer(bytes, "102CN00SHOAL.h5");
     expect(parsed.format).toBe("S-102");
     expect(parsed.s100Meta?.encoding).toBe("HDF5");
-    expect(parsed.s100Meta?.gridDimensions).toMatchObject({ rows: 4, cols: 4 });
-    expect(parsed.layerSummary.BATHYG).toBe(16);
-    expect(parsed.layerSummary.SOUNDG).toBeGreaterThan(0);
+    expect(parsed.s100Meta?.gridDimensions).toMatchObject({ rows: 60, cols: 60 });
+    const bathyDepths = parsed.features
+      .filter(ft => ft.layerCode === "BATHYG")
+      .map(ft => Number(ft.properties.DEPTH));
+    // Both the -1.5m drying height and the 2.1m shoal MUST survive conservative downsampling!
+    expect(Math.min(...bathyDepths)).toBeCloseTo(-1.5, 2);
+    expect(bathyDepths.some(d => Math.abs(d - 2.1) < 0.05)).toBe(true);
     expect(parsed.bbox).toEqual([121.8, 31.0, 122.2, 31.3]);
   });
 
-  it("parses real S-124 GML navigational warnings and S-100 Exchange Set ZIP with CATALOG.XML", async () => {
+  it("parses S-104 HDF5 water level ignoring -9999 nodata sentinels", async () => {
+    const mod = await h5wasm.ready;
+    const vpath = `/test_s104_${Date.now()}.h5`;
+    const f = new h5wasm.File(vpath, "w");
+    f.create_attribute("productSpecification", "INT.IHO.S-104.1.1");
+    f.create_attribute("westBoundLongitude", 121.0);
+    f.create_attribute("eastBoundLongitude", 122.0);
+    f.create_attribute("southBoundLatitude", 30.5);
+    f.create_attribute("northBoundLatitude", 31.5);
+    const grp = f.create_group("WaterLevel");
+    const sub = grp.create_group("Group_001");
+    sub.create_dataset({
+      name: "values",
+      data: new Float32Array([1.2, -9999, 1.5, 1.8]),
+      shape: [2, 2],
+    });
+    f.close();
+    const bytes = Buffer.from(mod.FS.readFile(vpath));
+    mod.FS.unlink(vpath);
+
+    const parsed = await parseS100Hdf5Buffer(bytes, "104CN00TIDE.h5");
+    expect(parsed.format).toBe("S-104");
+    expect(parsed.layerSummary.WTRLVL).toBe(3); // -9999 skipped!
+  });
+
+  it("parses real S-124 GML with interior rings & 3D posList and S-100 Exchange Set ZIP with CATALOG.XML", async () => {
     const gml = `<?xml version="1.0" encoding="UTF-8"?>
 <S124:Dataset xmlns:S124="http://www.iho.int/S124/1.0" xmlns:gml="http://www.opengis.net/gml/3.2">
   <DatasetIdentificationInformation>
@@ -331,9 +566,14 @@ describe("IHO S-100 Multi-Encoding Support (HDF5, GML, S-101, Exchange Set ZIP)"
         <gml:Polygon srsName="EPSG:4326">
           <gml:exterior>
             <gml:LinearRing>
-              <gml:posList>31.0 122.1 31.0 122.3 31.2 122.3 31.2 122.1 31.0 122.1</gml:posList>
+              <gml:posList srsDimension="2">31.0 122.1 31.0 122.3 31.2 122.3 31.2 122.1 31.0 122.1</gml:posList>
             </gml:LinearRing>
           </gml:exterior>
+          <gml:interior>
+            <gml:LinearRing>
+              <gml:posList srsDimension="2">31.05 122.15 31.05 122.20 31.10 122.20 31.10 122.15 31.05 122.15</gml:posList>
+            </gml:LinearRing>
+          </gml:interior>
         </gml:Polygon>
       </geometry>
     </S124:NavigationalWarningFeaturePart>
@@ -343,6 +583,9 @@ describe("IHO S-100 Multi-Encoding Support (HDF5, GML, S-101, Exchange Set ZIP)"
     expect(parsedGml.format).toBe("S-124");
     expect(parsedGml.features).toHaveLength(1);
     expect(parsedGml.layerSummary.NAVWNG).toBe(1);
+    // Exterior + interior ring both preserved
+    const polyCoords = parsedGml.features[0].geometry.coordinates as number[][][];
+    expect(polyCoords).toHaveLength(2);
     expect(parsedGml.bbox[0]).toBeCloseTo(122.1, 3);
     expect(parsedGml.bbox[1]).toBeCloseTo(31.0, 3);
 
@@ -375,86 +618,4 @@ describe("IHO S-100 Multi-Encoding Support (HDF5, GML, S-101, Exchange Set ZIP)"
     expect(parsedZip.s100Meta?.exchangeCatalogueId).toBe("S100_EX_UNIT_2026");
     expect(parsedZip.features).toHaveLength(1);
   });
-
-  it("parses S-101 ISO 8211 header and renders S-100 layers to PNG", () => {
-    const s101Buf = Buffer.from("001203L 010000024   4504DSID INT.IHO.S-101 101CN402101 EDTN=2 UPDN=1");
-    const parsed = parseS101Buffer(s101Buf, "101CN402101.000");
-    expect(parsed.format).toBe("S-101");
-    expect(parsed.code).toBe("101CN402101");
-
-    const png = renderChartPng({
-      bbox4326: [121.8, 30.8, 122.6, 31.4],
-      width: 256,
-      height: 256,
-      crs: "EPSG:3857",
-      transparent: true,
-      datasetBbox: [121.8, 30.8, 122.6, 31.4],
-      features: [
-        {
-          id: 1,
-          datasetId: 1,
-          layerCode: "BATHYG",
-          featureUid: "B1",
-          name: "8.2m",
-          geometryType: "Polygon",
-          geometry: {
-            type: "Polygon",
-            coordinates: [[[122.0, 31.0], [122.2, 31.0], [122.2, 31.2], [122.0, 31.2], [122.0, 31.0]]],
-          },
-          properties: { DEPTH: 8.2 },
-          minLon: 122.0,
-          minLat: 31.0,
-          maxLon: 122.2,
-          maxLat: 31.2,
-        },
-        {
-          id: 2,
-          datasetId: 1,
-          layerCode: "CURRNT",
-          featureUid: "C1",
-          name: "1.8kn",
-          geometryType: "Point",
-          geometry: { type: "Point", coordinates: [122.1, 31.1] },
-          properties: { SPEED: 1.8, DIRECTION: 120 },
-          minLon: 122.1,
-          minLat: 31.1,
-          maxLon: 122.1,
-          maxLat: 31.1,
-        },
-        {
-          id: 3,
-          datasetId: 1,
-          layerCode: "NAVWNG",
-          featureUid: "W1",
-          name: "施工区",
-          geometryType: "Point",
-          geometry: { type: "Point", coordinates: [122.25, 31.15] },
-          properties: { warningType: "Cable" },
-          minLon: 122.25,
-          minLat: 31.15,
-          maxLon: 122.25,
-          maxLat: 31.15,
-        },
-      ],
-      options: {
-        palette: "day",
-        safetyContour: 10,
-        shallowContour: 5,
-        deepContour: 20,
-        showSoundings: true,
-        showLabels: true,
-        showGrid: false,
-        enabledLayers: ALL_S57_LAYER_CODES,
-      },
-    });
-    expect(png[0]).toBe(0x89);
-    expect(png[1]).toBe(0x50);
-    expect(png.length).toBeGreaterThan(200);
-  });
 });
-import {
-  parseS100ExchangeSetZip,
-  parseS100GmlBuffer,
-  parseS100Hdf5Buffer,
-  parseS101Buffer,
-} from "./gis/s100Parser";

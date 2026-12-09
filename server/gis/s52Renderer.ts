@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Resvg } from "@resvg/resvg-js";
+import { renderAsync, Resvg } from "@resvg/resvg-js";
+
+export const RENDERER_VERSION = "2.1";
 import type { ChartFeature } from "../../drizzle/schema";
 import type { S52Palette, S52RenderOptions } from "../../shared/nautical";
 import { lonLatToMercator, type BBox } from "./projections";
@@ -457,10 +459,22 @@ export function renderChartSvg(req: RenderRequest): string {
   }
 
   // 5. DEPCNT (Depth Contours)
-  for (const f of byLayer.get("DEPCNT") ?? []) {
+  const depcntFeatures = byLayer.get("DEPCNT") ?? [];
+  // S-52 rule: select exact safety contour if present, otherwise next deeper available contour
+  const availableContours = Array.from(
+    new Set(
+      depcntFeatures
+        .map(f => Number(f.properties.VALDCO))
+        .filter(v => Number.isFinite(v))
+    )
+  ).sort((a, b) => a - b);
+  const effectiveSafetyContour =
+    availableContours.find(v => v >= options.safetyContour - 1e-6) ?? options.safetyContour;
+
+  for (const f of depcntFeatures) {
     if (f.geometry.type !== "LineString") continue;
     const valdco = Number(f.properties.VALDCO ?? 10);
-    const isSafety = Math.abs(valdco - options.safetyContour) < 0.5 || valdco === options.safetyContour;
+    const isSafety = Math.abs(valdco - effectiveSafetyContour) < 1e-6;
     const ld = lineToPath(f.geometry.coordinates as number[][]);
     parts.push(
       `<path d="${ld}" fill="none" stroke="${isSafety ? pal.safetyContour : pal.contour}" stroke-width="${isSafety ? 2.2 : 1.0}" stroke-opacity="${isSafety ? 0.95 : 0.78}"/>`
@@ -484,7 +498,7 @@ export function renderChartSvg(req: RenderRequest): string {
     const d = polyToPath(f.geometry);
     if (d) {
       parts.push(
-        `<path d="${d}" fill="${pal.land}" stroke="${pal.landStroke}" stroke-width="1.1"/>`
+        `<path d="${d}" fill="${pal.land}" fill-rule="evenodd" stroke="${pal.landStroke}" stroke-width="1.1"/>`
       );
     }
   }
@@ -518,17 +532,33 @@ export function renderChartSvg(req: RenderRequest): string {
 
   // 9. SOUNDG (Depth Soundings)
   if (options.showSoundings && effectiveZoom >= 7) {
-    for (const f of byLayer.get("SOUNDG") ?? []) {
+    // Grid-based collision avoidance (22px cells) + cap so dense 50k datasets never choke Resvg
+    const occupied = new Set<string>();
+    const MAX_SOUNDINGS_PER_TILE = 320;
+    let renderedSoundings = 0;
+    const sortedSoundings = [...(byLayer.get("SOUNDG") ?? [])].sort(
+      (a, b) => Number(a.properties.VALSOU ?? 999) - Number(b.properties.VALSOU ?? 999)
+    );
+    for (const f of sortedSoundings) {
+      if (renderedSoundings >= MAX_SOUNDINGS_PER_TILE) break;
       if (f.geometry.type !== "Point") continue;
       const [lon, lat] = f.geometry.coordinates as [number, number];
       const [px, py] = project(lon, lat);
       if (px < 6 || px > width - 6 || py < 6 || py > height - 6) continue;
+      const cellKey = `${Math.floor(px / 22)}:${Math.floor(py / 18)}`;
+      if (occupied.has(cellKey)) continue;
+      occupied.add(cellKey);
+      renderedSoundings += 1;
       const depth = Number(f.properties.VALSOU ?? 10);
-      const isShallow = depth < options.safetyContour;
-      const whole = Math.floor(depth);
-      const frac = Math.round((depth - whole) * 10);
+      const isDrying = depth < 0;
+      const isShallow = depth <= options.safetyContour;
+      // Carry-safe tenth rounding (e.g. 12.96 -> 13.0, never 12.10)
+      const absRounded10 = Math.round(Math.abs(depth) * 10);
+      const whole = Math.floor(absRounded10 / 10);
+      const frac = absRounded10 % 10;
+      const textDecor = isDrying ? ` text-decoration="underline"` : "";
       parts.push(
-        `<text x="${px.toFixed(1)}" y="${py.toFixed(1)}" fill="${isShallow ? pal.soundingShallow : pal.soundingSafe}" font-family="Liberation Sans, sans-serif" font-size="${isShallow ? 10.5 : 9.5}" font-weight="${isShallow ? "bold" : "normal"}" text-anchor="middle">${whole}<tspan font-size="7.5" dy="2">${frac > 0 ? frac : ""}</tspan></text>`
+        `<text x="${px.toFixed(1)}" y="${py.toFixed(1)}" fill="${isShallow ? pal.soundingShallow : pal.soundingSafe}" font-family="Liberation Sans, sans-serif" font-size="${isShallow ? 10.5 : 9.5}" font-weight="${isShallow ? "bold" : "normal"}" text-anchor="middle"${textDecor}>${whole}<tspan font-size="7.5" dy="2">${frac > 0 ? frac : ""}</tspan></text>`
       );
     }
   }
@@ -588,17 +618,33 @@ export function renderChartSvg(req: RenderRequest): string {
 
   // 12. Optional Lat/Lon Graticule
   if (options.showGrid) {
-    const step = lonSpan > 2 ? 0.5 : lonSpan > 0.5 ? 0.1 : 0.05;
-    const startLon = Math.ceil(bbox4326[0] / step) * step;
-    for (let lon = startLon; lon < bbox4326[2]; lon += step) {
-      const [px] = project(lon, bbox4326[1]);
+    const clampedMinLon = Math.max(-180, Math.min(180, bbox4326[0]));
+    const clampedMaxLon = Math.max(-180, Math.min(180, bbox4326[2]));
+    const clampedMinLat = Math.max(-90, Math.min(90, bbox4326[1]));
+    const clampedMaxLat = Math.max(-90, Math.min(90, bbox4326[3]));
+    const safeLonSpan = Math.max(1e-6, clampedMaxLon - clampedMinLon);
+    const safeLatSpan = Math.max(1e-6, clampedMaxLat - clampedMinLat);
+    const MAX_GRID_LINES = 48;
+    const baseStep = safeLonSpan > 20 ? 5 : safeLonSpan > 2 ? 0.5 : safeLonSpan > 0.5 ? 0.1 : 0.05;
+    const lonStep = Math.max(baseStep, safeLonSpan / MAX_GRID_LINES);
+    const latStep = Math.max(baseStep, safeLatSpan / MAX_GRID_LINES);
+
+    const startLon = Math.ceil(clampedMinLon / lonStep) * lonStep;
+    const lonCount = Math.min(MAX_GRID_LINES, Math.floor((clampedMaxLon - startLon) / lonStep) + 1);
+    for (let i = 0; i < lonCount; i++) {
+      const lon = startLon + i * lonStep;
+      if (lon >= clampedMaxLon) break;
+      const [px] = project(lon, clampedMinLat);
       parts.push(
         `<line x1="${px.toFixed(1)}" y1="0" x2="${px.toFixed(1)}" y2="${height}" stroke="${pal.gridLine}" stroke-width="0.8" stroke-dasharray="3 3"/>`
       );
     }
-    const startLat = Math.ceil(bbox4326[1] / step) * step;
-    for (let lat = startLat; lat < bbox4326[3]; lat += step) {
-      const [, py] = project(bbox4326[0], lat);
+    const startLat = Math.ceil(clampedMinLat / latStep) * latStep;
+    const latCount = Math.min(MAX_GRID_LINES, Math.floor((clampedMaxLat - startLat) / latStep) + 1);
+    for (let i = 0; i < latCount; i++) {
+      const lat = startLat + i * latStep;
+      if (lat >= clampedMaxLat) break;
+      const [, py] = project(clampedMinLon, lat);
       parts.push(
         `<line x1="0" y1="${py.toFixed(1)}" x2="${width}" y2="${py.toFixed(1)}" stroke="${pal.gridLine}" stroke-width="0.8" stroke-dasharray="3 3"/>`
       );
@@ -623,5 +669,24 @@ export function renderChartPng(req: RenderRequest): Buffer {
     },
   });
   const rendered = resvg.render();
+  return Buffer.from(rendered.asPng());
+}
+
+/**
+ * Non-blocking PNG rasterization using libuv worker thread pool via @resvg/resvg-js renderAsync.
+ */
+export async function renderChartPngAsync(req: RenderRequest): Promise<Buffer> {
+  const svg = renderChartSvg(req);
+  const rendered = await renderAsync(svg, {
+    fitTo: {
+      mode: "width",
+      value: req.width,
+    },
+    font: {
+      fontFiles: getFontFiles(),
+      loadSystemFonts: true,
+      defaultFontFamily: "Liberation Sans",
+    },
+  });
   return Buffer.from(rendered.asPng());
 }

@@ -1,3 +1,5 @@
+import { useAuth } from "@/_core/hooks/useAuth";
+import { startLogin } from "@/const";
 import { AppShell } from "@/components/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,10 +15,12 @@ import {
 import { trpc } from "@/lib/trpc";
 import { formatBytes } from "@shared/nautical";
 import {
+  AlertTriangle,
   Grid3x3,
   HardDrive,
   Layers,
   Loader2,
+  Lock,
   Play,
   RefreshCw,
   Square,
@@ -36,14 +40,17 @@ import { toast } from "sonner";
 
 export default function Tiles() {
   const utils = trpc.useUtils();
-  const { data: services } = trpc.services.list.useQuery();
-  const { data: jobs, refetch: refetchJobs } = trpc.tiles.listJobs.useQuery(undefined, {
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
+  const { data: services, isError: servicesError, refetch: refetchServices } = trpc.services.list.useQuery();
+  const { data: jobs, isError: jobsError, refetch: refetchJobs } = trpc.tiles.listJobs.useQuery(undefined, {
     refetchInterval: query => {
       const list = query.state.data;
       const hasActive = list?.some(j => j.status === "queued" || j.status === "running");
-      return hasActive ? 1200 : 12000;
+      return hasActive ? 1500 : 30_000;
     },
   });
+  const hasActiveJob = Boolean(jobs?.some(j => j.status === "queued" || j.status === "running"));
 
   const [serviceId, setServiceId] = useState<number | null>(null);
   const [scheme, setScheme] = useState<"EPSG:3857" | "EPSG:4326">("EPSG:3857");
@@ -69,7 +76,7 @@ export default function Tiles() {
 
   const { data: breakdown, refetch: refetchBreakdown } = trpc.tiles.zoomBreakdown.useQuery(
     { serviceId: serviceId ?? 0 },
-    { enabled: serviceId !== null, refetchInterval: 5000 }
+    { enabled: serviceId !== null, refetchInterval: hasActiveJob ? 2500 : false }
   );
 
   const startJobMut = trpc.tiles.startJob.useMutation({
@@ -86,6 +93,7 @@ export default function Tiles() {
       toast.info("已发送切片任务取消信号");
       void refetchJobs();
     },
+    onError: e => toast.error(e.message),
   });
 
   const purgeCacheMut = trpc.tiles.purgeCache.useMutation({
@@ -102,6 +110,47 @@ export default function Tiles() {
   return (
     <AppShell>
       <div className="space-y-5 max-w-[1600px] mx-auto">
+        {!isAdmin && (
+          <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-amber-200 flex items-center gap-2">
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+              当前为只读模式。启动切片任务、中止任务或清理瓦片缓存需要管理员权限。
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs border-amber-500/40 text-amber-200 hover:bg-amber-500/20"
+              onClick={() => {
+                try {
+                  startLogin();
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "未配置登录入口");
+                }
+              }}
+            >
+              登录管理员账号
+            </Button>
+          </div>
+        )}
+        {(servicesError || jobsError) && (
+          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 flex items-center justify-between gap-2 text-xs text-rose-200">
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400" />
+              瓦片队列或服务状态加载失败，请重试。
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs"
+              onClick={() => {
+                void refetchServices();
+                void refetchJobs();
+              }}
+            >
+              <RefreshCw className="w-3 h-3 mr-1" /> 重试
+            </Button>
+          </div>
+        )}
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
           {/* Left: Seeding Job Builder */}
           <Card className="xl:col-span-5 bg-card/90 border-border">
@@ -214,25 +263,35 @@ export default function Tiles() {
 
               {/* Real-time Estimation Box */}
               {estimate && (
-                <div className="rounded-lg border border-sky-500/30 bg-sky-500/8 p-3.5 grid grid-cols-3 gap-2 text-xs">
-                  <div>
-                    <div className="text-[10px] text-muted-foreground">范围估算瓦片数</div>
-                    <div className="font-mono font-bold text-foreground mt-0.5 tabular-nums">
-                      {estimate.totalEstimated.toLocaleString()}
+                <div className="rounded-lg border border-sky-500/30 bg-sky-500/8 p-3.5 space-y-2.5 text-xs">
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <div className="text-[10px] text-muted-foreground">范围估算瓦片数</div>
+                      <div className="font-mono font-bold text-foreground mt-0.5 tabular-nums">
+                        {estimate.totalEstimated.toLocaleString()}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-muted-foreground">本批次切片上限</div>
+                      <div className="font-mono font-bold text-cyan-300 mt-0.5 tabular-nums">
+                        {estimate.willProcess.toLocaleString()} 张
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-muted-foreground">预估缓存体积</div>
+                      <div className="font-mono font-bold text-amber-300 mt-0.5 tabular-nums">
+                        {formatBytes(estimate.estimatedSizeBytes)}
+                      </div>
                     </div>
                   </div>
-                  <div>
-                    <div className="text-[10px] text-muted-foreground">本批次切片上限</div>
-                    <div className="font-mono font-bold text-cyan-300 mt-0.5 tabular-nums">
-                      {estimate.willProcess.toLocaleString()} 张
+                  {estimate.totalEstimated > estimate.willProcess && (
+                    <div className="rounded bg-amber-500/15 border border-amber-500/35 px-2.5 py-1.5 text-[11px] text-amber-200 flex items-start gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
+                      <span>
+                        范围估算超过单批次预热上限（{estimate.willProcess} 张），本次仅预热低层级至上限部分，未预热瓦片仍会在 WebGIS 访问时按需实时渲染并缓存。
+                      </span>
                     </div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] text-muted-foreground">预估缓存体积</div>
-                    <div className="font-mono font-bold text-amber-300 mt-0.5 tabular-nums">
-                      {formatBytes(estimate.estimatedSizeBytes)}
-                    </div>
-                  </div>
+                  )}
                 </div>
               )}
 

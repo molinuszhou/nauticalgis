@@ -1,0 +1,46 @@
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-CHANGE_ME_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-chartpub}
+      MYSQL_USER: ${MYSQL_USER:-chartpub}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-CHANGE_ME_STRONG_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --max_allowed_packet=64M
+    volumes:
+      - chartpub_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-CHANGE_ME_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  chartpub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "${PORT:-3000}:3000"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: mysql://${MYSQL_USER:-chartpub}:${MYSQL_PASSWORD:-CHANGE_ME_STRONG_PASSWORD}@mysql:3306/${MYSQL_DATABASE:-chartpub}
+      TRUST_PROXY: ${TRUST_PROXY:-1}
+      CHARTPUB_FRAME_OPTIONS: ${CHARTPUB_FRAME_OPTIONS:-SAMEORIGIN}
+      CHARTPUB_ALLOW_DEMO_SEED: ${CHARTPUB_ALLOW_DEMO_SEED:-false}
+    volumes:
+      - chartpub_app_data:/app/data
+
+volumes:
+  chartpub_mysql_data:
+  chartpub_app_data:

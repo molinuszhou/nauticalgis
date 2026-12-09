@@ -7,7 +7,45 @@ function esc(val: string | number | null | undefined): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+/**
+ * OGC WMS ServiceExceptionReport XML (1.1.1 & 1.3.0)
+ */
+export function buildWmsExceptionXml(
+  code: string,
+  message: string,
+  version = "1.3.0"
+): string {
+  if (version.startsWith("1.1")) {
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<ServiceExceptionReport version="1.1.1">
+  <ServiceException code="${esc(code)}">${esc(message)}</ServiceException>
+</ServiceExceptionReport>`;
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc">
+  <ServiceException code="${esc(code)}">${esc(message)}</ServiceException>
+</ServiceExceptionReport>`;
+}
+
+/**
+ * OGC OWS 1.1 ExceptionReport XML (WMTS / WFS)
+ */
+export function buildOwsExceptionXml(
+  exceptionCode: string,
+  message: string,
+  locator?: string
+): string {
+  const locAttr = locator ? ` locator="${esc(locator)}"` : "";
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<ows:ExceptionReport xmlns:ows="http://www.opengis.net/ows/1.1" version="1.1.0">
+  <ows:Exception exceptionCode="${esc(exceptionCode)}"${locAttr}>
+    <ows:ExceptionText>${esc(message)}</ows:ExceptionText>
+  </ows:Exception>
+</ows:ExceptionReport>`;
 }
 
 /**
@@ -63,6 +101,9 @@ export function buildWmsCapabilitiesXml(
         <DCPType><HTTP><Get><OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="${esc(endpoint)}?"/></Get></HTTP></DCPType>
       </GetFeatureInfo>
     </Request>
+    <Exception>
+      <Format>application/vnd.ogc.se_xml</Format>
+    </Exception>
     <Layer queryable="1">
       <Name>${esc(service.serviceCode)}</Name>
       <Title>${esc(service.title)}</Title>
@@ -95,6 +136,7 @@ ${subLayersXml}
     <OnlineResource xlink:type="simple" xlink:href="${esc(endpoint)}"/>
     <ContactInformation>
       <ContactPersonPrimary>
+        <ContactPerson>Hydrographic Data Operations</ContactPerson>
         <ContactOrganization>${esc(dataset.agency)}</ContactOrganization>
       </ContactPersonPrimary>
     </ContactInformation>
@@ -119,7 +161,6 @@ ${subLayersXml}
     </Request>
     <Exception>
       <Format>XML</Format>
-      <Format>JSON</Format>
     </Exception>
     <Layer queryable="1">
       <Name>${esc(service.serviceCode)}</Name>
@@ -155,29 +196,31 @@ export function buildWmtsCapabilitiesXml(
   const endpoint = `${baseUrl}/api/gis/wmts/${service.serviceCode}`;
 
   const mercatorMatrices: string[] = [];
-  for (let z = 0; z <= 18; z++) {
-    const scaleDenom = (559082264.0287178 / Math.pow(2, z)).toFixed(6);
+  const tileDim = service.tileSize || 256;
+  const scaleFactor = tileDim / 256;
+  for (let z = service.minZoom; z <= service.maxZoom; z++) {
+    const scaleDenom = ((559082264.0287178 / scaleFactor) / Math.pow(2, z)).toFixed(6);
     const dim = Math.pow(2, z);
     mercatorMatrices.push(`      <TileMatrix>
         <ows:Identifier>${z}</ows:Identifier>
         <ScaleDenominator>${scaleDenom}</ScaleDenominator>
         <TopLeftCorner>-20037508.342789244 20037508.342789244</TopLeftCorner>
-        <TileWidth>256</TileWidth>
-        <TileHeight>256</TileHeight>
+        <TileWidth>${tileDim}</TileWidth>
+        <TileHeight>${tileDim}</TileHeight>
         <MatrixWidth>${dim}</MatrixWidth>
         <MatrixHeight>${dim}</MatrixHeight>
       </TileMatrix>`);
   }
 
   const crs84Matrices: string[] = [];
-  for (let z = 0; z <= 18; z++) {
-    const scaleDenom = (279541132.0143589 / Math.pow(2, z)).toFixed(6);
+  for (let z = service.minZoom; z <= service.maxZoom; z++) {
+    const scaleDenom = ((279541132.0143589 / scaleFactor) / Math.pow(2, z)).toFixed(6);
     crs84Matrices.push(`      <TileMatrix>
         <ows:Identifier>${z}</ows:Identifier>
         <ScaleDenominator>${scaleDenom}</ScaleDenominator>
         <TopLeftCorner>-180.0 90.0</TopLeftCorner>
-        <TileWidth>256</TileWidth>
-        <TileHeight>256</TileHeight>
+        <TileWidth>${tileDim}</TileWidth>
+        <TileHeight>${tileDim}</TileHeight>
         <MatrixWidth>${Math.pow(2, z + 1)}</MatrixWidth>
         <MatrixHeight>${Math.pow(2, z)}</MatrixHeight>
       </TileMatrix>`);
@@ -196,10 +239,10 @@ export function buildWmtsCapabilitiesXml(
   </ows:ServiceIdentification>
   <ows:OperationsMetadata>
     <ows:Operation name="GetCapabilities">
-      <ows:DCP><ows:HTTP><ows:Get xlink:href="${esc(endpoint)}?"/></ows:HTTP></ows:DCP>
+      <ows:DCP><ows:HTTP><ows:Get xlink:href="${esc(endpoint)}?"><ows:Constraint name="GetEncoding"><ows:AllowedValues><ows:Value>KVP</ows:Value></ows:AllowedValues></ows:Constraint></ows:Get></ows:HTTP></ows:DCP>
     </ows:Operation>
     <ows:Operation name="GetTile">
-      <ows:DCP><ows:HTTP><ows:Get xlink:href="${esc(endpoint)}?"/></ows:HTTP></ows:DCP>
+      <ows:DCP><ows:HTTP><ows:Get xlink:href="${esc(endpoint)}?"><ows:Constraint name="GetEncoding"><ows:AllowedValues><ows:Value>KVP</ows:Value></ows:AllowedValues></ows:Constraint></ows:Get></ows:HTTP></ows:DCP>
     </ows:Operation>
   </ows:OperationsMetadata>
   <Contents>
@@ -225,7 +268,7 @@ ${mercatorMatrices.join("\n")}
     </TileMatrixSet>
     <TileMatrixSet>
       <ows:Identifier>WorldCRS84Quad</ows:Identifier>
-      <ows:SupportedCRS>urn:ogc:def:crs:EPSG::4326</ows:SupportedCRS>
+      <ows:SupportedCRS>urn:ogc:def:crs:OGC:1.3:CRS84</ows:SupportedCRS>
 ${crs84Matrices.join("\n")}
     </TileMatrixSet>
   </Contents>
@@ -241,29 +284,43 @@ export function buildTileJson(
   baseUrl: string,
   apiKey?: string
 ) {
-  const centerLon = Number(((dataset.bboxMinLon + dataset.bboxMaxLon) / 2).toFixed(5));
-  const centerLat = Number(((dataset.bboxMinLat + dataset.bboxMaxLat) / 2).toFixed(5));
+  const rawCenterLon = (dataset.bboxMinLon + dataset.bboxMaxLon) / 2;
+  const rawCenterLat = (dataset.bboxMinLat + dataset.bboxMaxLat) / 2;
+  const centerLon = Math.min(dataset.bboxMaxLon, Math.max(dataset.bboxMinLon, Number(rawCenterLon.toFixed(6))));
+  const centerLat = Math.min(dataset.bboxMaxLat, Math.max(dataset.bboxMinLat, Number(rawCenterLat.toFixed(6))));
   const defaultZoom = Math.min(
     service.maxZoom,
     Math.max(service.minZoom, Math.round((service.minZoom + service.maxZoom) / 2))
   );
   const keySuffix = apiKey ? `?api_key=${encodeURIComponent(apiKey)}` : "";
   const keyAmp = apiKey ? `&api_key=${encodeURIComponent(apiKey)}` : "";
+  const actualFormat = "png";
+  const tileTemplates = service.enableXyz
+    ? [`${baseUrl}/api/gis/xyz/${service.serviceCode}/{z}/{x}/{y}.${actualFormat}${keySuffix}`]
+    : service.enableTms
+      ? [`${baseUrl}/api/gis/tms/${service.serviceCode}/{z}/{x}/{y}.${actualFormat}${keySuffix}`]
+      : [];
 
   return {
     tilejson: "3.0.0",
     id: service.serviceCode,
     name: service.title,
     description: service.abstract || dataset.description || "",
-    version: dataset.version,
+    version: `${dataset.version}-${dataset.edition}.${dataset.updateNumber}`,
     attribution: dataset.agency,
-    scheme: "xyz",
-    format: service.tileFormat,
-    tiles: [`${baseUrl}/api/gis/xyz/${service.serviceCode}/{z}/{x}/{y}.${service.tileFormat}${keySuffix}`],
-    tms: [`${baseUrl}/api/gis/tms/${service.serviceCode}/{z}/{x}/{y}.${service.tileFormat}${keySuffix}`],
-    wms: `${baseUrl}/api/gis/wms/${service.serviceCode}${keySuffix}`,
-    wmts: `${baseUrl}/api/gis/wmts/${service.serviceCode}?SERVICE=WMTS&REQUEST=GetCapabilities${keyAmp}`,
-    wfs: `${baseUrl}/api/gis/wfs/${service.serviceCode}?SERVICE=WFS&REQUEST=GetFeature${keyAmp}`,
+    scheme: service.enableXyz ? "xyz" : "tms",
+    format: actualFormat,
+    tiles: tileTemplates,
+    ...(service.enableTms
+      ? { tms: [`${baseUrl}/api/gis/tms/${service.serviceCode}/{z}/{x}/{y}.${actualFormat}${keySuffix}`] }
+      : {}),
+    ...(service.enableWms ? { wms: `${baseUrl}/api/gis/wms/${service.serviceCode}${keySuffix}` } : {}),
+    ...(service.enableWmts
+      ? { wmts: `${baseUrl}/api/gis/wmts/${service.serviceCode}?SERVICE=WMTS&REQUEST=GetCapabilities${keyAmp}` }
+      : {}),
+    ...(service.enableWfs
+      ? { wfs: `${baseUrl}/api/gis/wfs/${service.serviceCode}?SERVICE=WFS&REQUEST=GetFeature${keyAmp}` }
+      : {}),
     minzoom: service.minZoom,
     maxzoom: service.maxZoom,
     bounds: [

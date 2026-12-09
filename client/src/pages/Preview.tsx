@@ -14,17 +14,21 @@ import { trpc } from "@/lib/trpc";
 import { formatDMS, type S52Palette } from "@shared/nautical";
 import L from "leaflet";
 import {
+  AlertTriangle,
   Compass,
   Crosshair,
   Eye,
   Info,
+  KeyRound,
   Layers,
   Loader2,
   LocateFixed,
+  RefreshCw,
+  SlidersHorizontal,
   SplitSquareHorizontal,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 type PreviewProtocol = "WMS" | "WMTS" | "XYZ" | "TMS";
@@ -43,9 +47,8 @@ interface FeatureInfoResponse {
 }
 
 export default function Preview() {
-  const { data: services, isLoading } = trpc.services.list.useQuery();
+  const { data: services, isLoading, isError, refetch } = trpc.services.list.useQuery();
 
-  // Parse optional ?service=... query param
   const initialSlug = useMemo(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get("service") ?? "";
@@ -59,34 +62,49 @@ export default function Preview() {
   const [safetyContour, setSafetyContour] = useState(10);
   const [showGrid, setShowGrid] = useState(false);
   const [showWfsOverlay, setShowWfsOverlay] = useState(false);
-  const [previewApiKey, setPreviewApiKey] = useState("");
+  const [wfsTruncatedInfo, setWfsTruncatedInfo] = useState<{
+    returned: number;
+    matched: number;
+  } | null>(null);
+
+  // Explicit API Key draft + applied state so typing never triggers per-keystroke tile reloads
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [appliedApiKey, setAppliedApiKey] = useState("");
+
+  // Mobile collapsible sidebar
+  const [controlsOpen, setControlsOpen] = useState(false);
 
   // Split-Screen Swipe Comparison state
   const [swipeEnabled, setSwipeEnabled] = useState(false);
   const [swipePos, setSwipePos] = useState(50);
   const swipePosRef = useRef(50);
   const [rightPalette, setRightPalette] = useState<S52Palette>("night");
-  const [draggingSwipe, setDraggingSwipe] = useState(false);
+  const draggingSwipeRef = useRef(false);
+  const canvasWrapRef = useRef<HTMLDivElement>(null);
 
-  // Live coordinate & scale HUD
+  // Live coordinate & scale HUD (throttled via requestAnimationFrame)
   const [cursorCoords, setCursorCoords] = useState<{ lat: number; lon: number }>({
     lat: 31.18,
     lon: 121.95,
   });
   const [zoomLevel, setZoomLevel] = useState(10);
 
-  // WMS GetFeatureInfo Inspector
+  // WMS GetFeatureInfo Inspector (with AbortController & request sequence guard)
   const [pickingInfo, setPickingInfo] = useState(false);
   const [featureInfo, setFeatureInfo] = useState<FeatureInfoResponse | null>(null);
+  const clickAbortRef = useRef<AbortController | null>(null);
+  const clickSeqRef = useRef(0);
 
   // Leaflet refs
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const baseLayerRef = useRef<L.TileLayer | null>(null);
-  const primaryLayerRef = useRef<L.Layer | null>(null);
-  const rightLayerRef = useRef<L.Layer | null>(null);
+  const primaryLayerRef = useRef<L.TileLayer | null>(null);
+  const rightLayerRef = useRef<L.TileLayer | null>(null);
   const wfsLayerRef = useRef<L.GeoJSON | null>(null);
   const clickMarkerRef = useRef<L.CircleMarker | null>(null);
+  const opacityRef = useRef(opacity);
+  opacityRef.current = opacity;
 
   const runningServices = useMemo(
     () => (services ?? []).filter(s => s.status === "running"),
@@ -98,18 +116,55 @@ export default function Preview() {
     return runningServices.find(s => s.serviceCode === selectedCode) ?? runningServices[0];
   }, [runningServices, selectedCode]);
 
-  // Sync defaults when switching active service
+  const protocolAvailability = useMemo<Record<PreviewProtocol, boolean>>(() => {
+    if (!activeService) {
+      return { WMS: false, WMTS: false, XYZ: false, TMS: false };
+    }
+    return {
+      WMS: activeService.enableWms,
+      WMTS: activeService.enableWmts,
+      XYZ: activeService.enableXyz,
+      TMS: activeService.enableTms,
+    };
+  }, [activeService]);
+
+  // Sync defaults & reset API key when switching active service
   useEffect(() => {
-    if (!activeService) return;
+    if (!activeService) {
+      setFeatureInfo(null);
+      setWfsTruncatedInfo(null);
+      return;
+    }
     if (selectedCode !== activeService.serviceCode) {
       setSelectedCode(activeService.serviceCode);
     }
     setPalette(activeService.s52Palette);
     setSafetyContour(activeService.safetyContour);
     setRightPalette(activeService.s52Palette === "night" ? "day" : "night");
+    setApiKeyDraft("");
+    setAppliedApiKey("");
+    setFeatureInfo(null);
+    setWfsTruncatedInfo(null);
+
+    // Ensure selected protocol is enabled on the new service
+    const enabledMap: Record<PreviewProtocol, boolean> = {
+      WMS: activeService.enableWms,
+      WMTS: activeService.enableWmts,
+      XYZ: activeService.enableXyz,
+      TMS: activeService.enableTms,
+    };
+    if (!enabledMap[protocol]) {
+      const firstEnabled = (["WMS", "WMTS", "XYZ", "TMS"] as PreviewProtocol[]).find(
+        p => enabledMap[p]
+      );
+      if (firstEnabled) setProtocol(firstEnabled);
+    }
+    if (!activeService.enableWfs && showWfsOverlay) {
+      setShowWfsOverlay(false);
+    }
   }, [activeService?.id]);
 
-  // Initialize Leaflet Map once
+  // Initialize Leaflet Map once with rAF-throttled mousemove HUD
   useEffect(() => {
     if (!mapContainerRef.current || mapRef.current) return;
     const map = L.map(mapContainerRef.current, {
@@ -122,8 +177,16 @@ export default function Preview() {
     L.control.zoom({ position: "topright" }).addTo(map);
     L.control.scale({ position: "bottomright", metric: true, imperial: true }).addTo(map);
 
+    let rafId = 0;
+    let pendingLatLng: { lat: number; lon: number } | null = null;
     map.on("mousemove", e => {
-      setCursorCoords({ lat: e.latlng.lat, lon: e.latlng.lng });
+      pendingLatLng = { lat: e.latlng.lat, lon: e.latlng.lng };
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0;
+          if (pendingLatLng) setCursorCoords(pendingLatLng);
+        });
+      }
     });
     map.on("zoomend", () => {
       setZoomLevel(map.getZoom());
@@ -131,13 +194,14 @@ export default function Preview() {
 
     mapRef.current = map;
     return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      clickAbortRef.current?.abort();
       map.remove();
       mapRef.current = null;
     };
   }, []);
 
-  // Fit bounds when active service changes
-  const flyToServiceBounds = () => {
+  const flyToServiceBounds = useCallback(() => {
     const map = mapRef.current;
     const ds = activeService?.dataset;
     if (!map || !ds) return;
@@ -148,11 +212,11 @@ export default function Preview() {
       ],
       { padding: [24, 24] }
     );
-  };
+  }, [activeService?.dataset]);
 
   useEffect(() => {
     flyToServiceBounds();
-  }, [activeService?.id]);
+  }, [activeService?.id, flyToServiceBounds]);
 
   // Manage Base Map Layer
   useEffect(() => {
@@ -183,7 +247,6 @@ export default function Preview() {
     }
   }, [baseMap]);
 
-  // Helper to construct a Leaflet chart layer for any protocol + palette
   const createChartLayer = (
     svcCode: string,
     proto: PreviewProtocol,
@@ -206,7 +269,6 @@ export default function Preview() {
         version: "1.3.0",
         opacity: op,
         zIndex,
-        // Custom S-52 params forwarded automatically by Leaflet WMS
         ...({
           safety_contour: String(sc),
           grid: grid ? "1" : "0",
@@ -235,14 +297,15 @@ export default function Preview() {
     });
   };
 
-  // Mount / update Primary Nautical Chart Layer
+  // Mount / update Primary Nautical Chart Layer (opacity changes handled separately without reload!)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !activeService) return;
+    if (!map) return;
     if (primaryLayerRef.current) {
       map.removeLayer(primaryLayerRef.current);
       primaryLayerRef.current = null;
     }
+    if (!activeService || !protocolAvailability[protocol]) return;
 
     const layer = createChartLayer(
       activeService.serviceCode,
@@ -250,17 +313,25 @@ export default function Preview() {
       palette,
       safetyContour,
       showGrid,
-      opacity,
+      opacityRef.current,
       10,
-      previewApiKey
+      appliedApiKey
     );
     layer.addTo(map);
     primaryLayerRef.current = layer;
-  }, [activeService?.serviceCode, protocol, palette, safetyContour, showGrid, opacity, previewApiKey]);
+  }, [
+    activeService?.serviceCode,
+    protocol,
+    protocolAvailability,
+    palette,
+    safetyContour,
+    showGrid,
+    appliedApiKey,
+  ]);
 
-  const applySwipeClip = () => {
+  const applySwipeClip = useCallback(() => {
     const map = mapRef.current;
-    const rightLayer = rightLayerRef.current as L.TileLayer | null;
+    const rightLayer = rightLayerRef.current;
     if (!map || !rightLayer) return;
     const container = rightLayer.getContainer();
     if (!container) return;
@@ -269,27 +340,32 @@ export default function Preview() {
     const se = map.containerPointToLayerPoint(size);
     const clipX = nw.x + (size.x * swipePosRef.current) / 100;
     container.style.clip = `rect(${nw.y}px, ${se.x}px, ${se.y}px, ${clipX}px)`;
-  };
+  }, []);
 
-  // Mount / update Right-Side Swipe Comparison Layer (does NOT recreate on swipePos drag)
+  // Mount / update Right-Side Swipe Comparison Layer
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !activeService) return;
+    if (!map) return;
     if (rightLayerRef.current) {
       map.removeLayer(rightLayerRef.current);
       rightLayerRef.current = null;
     }
-    if (!swipeEnabled) return;
+    if (!activeService || !swipeEnabled) return;
 
+    const rightProto: PreviewProtocol = activeService.enableXyz
+      ? "XYZ"
+      : activeService.enableWmts
+        ? "WMTS"
+        : "WMS";
     const rightLayer = createChartLayer(
       activeService.serviceCode,
-      "XYZ",
+      rightProto,
       rightPalette,
       safetyContour,
       showGrid,
-      opacity,
+      opacityRef.current,
       20,
-      previewApiKey
+      appliedApiKey
     );
     rightLayer.addTo(map);
     rightLayerRef.current = rightLayer;
@@ -299,34 +375,70 @@ export default function Preview() {
     return () => {
       map.off("move zoom resize", applySwipeClip);
     };
-  }, [swipeEnabled, rightPalette, activeService?.serviceCode, safetyContour, showGrid, opacity, previewApiKey]);
+  }, [
+    swipeEnabled,
+    rightPalette,
+    activeService?.serviceCode,
+    activeService?.enableXyz,
+    activeService?.enableWmts,
+    safetyContour,
+    showGrid,
+    appliedApiKey,
+    applySwipeClip,
+  ]);
 
-  // Smoothly clip right-side comparison layer on swipe drag without reloading tiles
+  // Apply opacity in-place without recreating or re-fetching any tiles
+  useEffect(() => {
+    primaryLayerRef.current?.setOpacity(opacity);
+    rightLayerRef.current?.setOpacity(opacity);
+  }, [opacity]);
+
   useEffect(() => {
     swipePosRef.current = swipePos;
-    if (swipeEnabled) {
-      applySwipeClip();
-    }
-  }, [swipePos, swipeEnabled]);
+    if (swipeEnabled) applySwipeClip();
+  }, [swipePos, swipeEnabled, applySwipeClip]);
 
-  // Mount / update WFS GeoJSON Vector Overlay
+  // Mount / update WFS GeoJSON Vector Overlay (uses X-API-Key header & XSS-safe DOM tooltips)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !activeService) return;
+    if (!map) return;
     if (wfsLayerRef.current) {
       map.removeLayer(wfsLayerRef.current);
       wfsLayerRef.current = null;
     }
-    if (!showWfsOverlay) return;
+    setWfsTruncatedInfo(null);
+    if (!activeService || !showWfsOverlay || !activeService.enableWfs) return;
 
-    let cancelled = false;
-    const keyQuery = previewApiKey.trim()
-      ? `?api_key=${encodeURIComponent(previewApiKey.trim())}`
-      : "";
-    void fetch(`/api/gis/geojson/${activeService.serviceCode}${keyQuery}`)
-      .then(r => r.json())
+    const controller = new AbortController();
+    const headers: Record<string, string> = {};
+    if (appliedApiKey.trim()) {
+      headers["X-API-Key"] = appliedApiKey.trim();
+    }
+
+    void fetch(`/api/gis/geojson/${activeService.serviceCode}`, {
+      headers,
+      signal: controller.signal,
+    })
+      .then(async r => {
+        if (!r.ok) {
+          const body = await r.json().catch(() => ({}));
+          throw new Error(body.error || `HTTP ${r.status}`);
+        }
+        return r.json();
+      })
       .then(geojson => {
-        if (cancelled || !mapRef.current) return;
+        if (controller.signal.aborted || !mapRef.current) return;
+        if (
+          typeof geojson.numberMatched === "number" &&
+          typeof geojson.numberReturned === "number" &&
+          geojson.numberMatched > geojson.numberReturned
+        ) {
+          setWfsTruncatedInfo({
+            returned: geojson.numberReturned,
+            matched: geojson.numberMatched,
+          });
+        }
+
         const layer = L.geoJSON(geojson, {
           style: feature => {
             const code = feature?.properties?.layerCode;
@@ -350,9 +462,9 @@ export default function Preview() {
                     ? "#f59e0b"
                     : code === "CURRNT"
                       ? "#22d3ee"
-                  : code === "BOYLAT"
-                    ? "#22c55e"
-                    : "#38bdf8";
+                      : code === "BOYLAT"
+                        ? "#22c55e"
+                        : "#38bdf8";
             return L.circleMarker(latlng, {
               radius: code === "SOUNDG" ? 3 : 5,
               color,
@@ -362,35 +474,46 @@ export default function Preview() {
             });
           },
           onEachFeature: (feature, lyr) => {
-            const p = feature.properties || {};
-            lyr.bindTooltip(
-              `<div style="font-size:11px"><b>[${p.layerCode || "OBJ"}]</b> ${p.name || p.OBJNAM || ""}</div>`,
-              { sticky: true }
-            );
+            // Safe DOM construction using textContent — eliminates stored XSS via feature properties
+            const p = (feature.properties || {}) as Record<string, unknown>;
+            const tooltipEl = document.createElement("div");
+            tooltipEl.style.fontSize = "11px";
+            const codeTag = document.createElement("b");
+            codeTag.textContent = `[${String(p.layerCode || "OBJ")}] `;
+            const nameSpan = document.createElement("span");
+            nameSpan.textContent = String(p.name || p.OBJNAM || "");
+            tooltipEl.appendChild(codeTag);
+            tooltipEl.appendChild(nameSpan);
+            lyr.bindTooltip(tooltipEl, { sticky: true });
           },
         }).addTo(mapRef.current);
         layer.setZIndex?.(30);
         wfsLayerRef.current = layer;
       })
-      .catch(() => {
-        toast.error("加载 WFS GeoJSON 矢量叠加层失败");
+      .catch(err => {
+        if (controller.signal.aborted) return;
+        toast.error(`加载 WFS GeoJSON 矢量叠加层失败：${err instanceof Error ? err.message : ""}`);
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [showWfsOverlay, activeService?.serviceCode, previewApiKey]);
+  }, [showWfsOverlay, activeService?.serviceCode, activeService?.enableWfs, appliedApiKey]);
 
-  // Handle Map Click -> Real WMS GetFeatureInfo Query
+  // Handle Map Click -> Real WMS GetFeatureInfo Query (AbortController + header auth + sequence guard)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !activeService) return;
 
     const handleClick = async (e: L.LeafletMouseEvent) => {
+      if (!activeService.enableWms) {
+        toast.info("当前服务未开启 WMS 协议，无法执行 GetFeatureInfo 点选拾取");
+        return;
+      }
+
       const size = map.getSize();
       const bounds = map.getBounds();
       const point = map.latLngToContainerPoint(e.latlng);
-      // Use EPSG:3857 projected meters matching Leaflet's map projection for exact click latitude
       const swM = L.CRS.EPSG3857.project(bounds.getSouthWest());
       const neM = L.CRS.EPSG3857.project(bounds.getNorthEast());
       const bbox = `${swM.x},${swM.y},${neM.x},${neM.y}`;
@@ -406,20 +529,34 @@ export default function Preview() {
         weight: 2,
       }).addTo(map);
 
+      clickAbortRef.current?.abort();
+      const controller = new AbortController();
+      clickAbortRef.current = controller;
+      const seq = ++clickSeqRef.current;
+
       setPickingInfo(true);
       try {
-        const keyAmp = previewApiKey.trim()
-          ? `&api_key=${encodeURIComponent(previewApiKey.trim())}`
-          : "";
-        const url = `/api/gis/wms/${activeService.serviceCode}?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetFeatureInfo&SRS=EPSG:3857&BBOX=${bbox}&WIDTH=${size.x}&HEIGHT=${size.y}&X=${Math.round(point.x)}&Y=${Math.round(point.y)}&QUERY_LAYERS=${activeService.serviceCode}&INFO_FORMAT=application/json${keyAmp}`;
-        const resp = await fetch(url);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const headers: Record<string, string> = {};
+        if (appliedApiKey.trim()) {
+          headers["X-API-Key"] = appliedApiKey.trim();
+        }
+        const url = `/api/gis/wms/${activeService.serviceCode}?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetFeatureInfo&SRS=EPSG:3857&BBOX=${bbox}&WIDTH=${size.x}&HEIGHT=${size.y}&X=${Math.round(point.x)}&Y=${Math.round(point.y)}&QUERY_LAYERS=${activeService.serviceCode}&INFO_FORMAT=application/json`;
+        const resp = await fetch(url, { headers, signal: controller.signal });
+        if (!resp.ok) {
+          const errJson = await resp.json().catch(() => ({}));
+          throw new Error(errJson.error || `HTTP ${resp.status}`);
+        }
         const json = (await resp.json()) as FeatureInfoResponse;
-        setFeatureInfo(json);
+        if (seq === clickSeqRef.current) {
+          setFeatureInfo(json);
+        }
       } catch (err) {
+        if (controller.signal.aborted) return;
         toast.error(`GetFeatureInfo 拾取失败: ${err instanceof Error ? err.message : ""}`);
       } finally {
-        setPickingInfo(false);
+        if (seq === clickSeqRef.current) {
+          setPickingInfo(false);
+        }
       }
     };
 
@@ -427,241 +564,342 @@ export default function Preview() {
     return () => {
       map.off("click", handleClick);
     };
-  }, [activeService?.serviceCode, previewApiKey]);
+  }, [activeService?.serviceCode, activeService?.enableWms, appliedApiKey]);
 
-  // Approximate map scale denominator from zoom & latitude
   const approxScale = Math.round(
     (591657550.5 * Math.cos((cursorCoords.lat * Math.PI) / 180)) / Math.pow(2, zoomLevel)
   );
 
-  // Swipe handle drag handler
-  const handleSwipeMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!draggingSwipe) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const pct = ((e.clientX - rect.left) / rect.width) * 100;
+  // Pointer Events swipe handler (works seamlessly on mouse, trackpad, and touch screens)
+  const updateSwipeFromClientX = (clientX: number) => {
+    const el = canvasWrapRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = ((clientX - rect.left) / rect.width) * 100;
     setSwipePos(Math.max(8, Math.min(92, pct)));
   };
+
+  const handleSwipePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    draggingSwipeRef.current = true;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    updateSwipeFromClientX(e.clientX);
+  };
+
+  const handleSwipePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingSwipeRef.current) return;
+    updateSwipeFromClientX(e.clientX);
+  };
+
+  const handleSwipePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    draggingSwipeRef.current = false;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore if not captured
+    }
+  };
+
+  const handleSwipeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      setSwipePos(p => Math.max(8, p - 2));
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      setSwipePos(p => Math.min(92, p + 2));
+    }
+  };
+
+  const controlsPanel = (
+    <div className="flex flex-col h-full overflow-y-auto">
+      <div className="p-4 border-b border-border space-y-3">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-semibold flex items-center gap-1.5">
+            <Layers className="w-4 h-4 text-sky-400" />
+            海图服务与协议切换
+          </span>
+          <div className="flex items-center gap-1">
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={!activeService}
+              onClick={flyToServiceBounds}
+              className="h-6 px-2 text-[11px] text-cyan-300"
+            >
+              <LocateFixed className="w-3 h-3 mr-1" /> 定位图幅
+            </Button>
+            <button
+              type="button"
+              aria-label="收起控制面板"
+              onClick={() => setControlsOpen(false)}
+              className="lg:hidden p-1 rounded hover:bg-secondary text-muted-foreground"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {isLoading ? (
+          <div className="flex items-center gap-2 text-xs text-muted-foreground py-2">
+            <Loader2 className="w-4 h-4 animate-spin" /> 加载服务中...
+          </div>
+        ) : isError ? (
+          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs space-y-2">
+            <div className="text-rose-300 flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5" /> 加载服务列表失败
+            </div>
+            <Button size="sm" variant="outline" className="h-7 text-xs w-full" onClick={() => void refetch()}>
+              <RefreshCw className="w-3 h-3 mr-1" /> 重试
+            </Button>
+          </div>
+        ) : runningServices.length === 0 ? (
+          <div className="rounded-lg border border-border bg-secondary/40 p-2.5 text-xs text-muted-foreground">
+            暂无运行中的海图服务，请先在「服务发布与样式」页面启用服务。
+          </div>
+        ) : (
+          <Select value={selectedCode} onValueChange={setSelectedCode}>
+            <SelectTrigger className="bg-background border-border text-xs">
+              <SelectValue placeholder="选择运行中的海图服务" />
+            </SelectTrigger>
+            <SelectContent>
+              {runningServices.map(s => (
+                <SelectItem key={s.id} value={s.serviceCode}>
+                  {s.serviceCode} · {s.dataset?.code}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+
+        {/* Protocol Quick Pills */}
+        <div className="space-y-1.5">
+          <Label className="text-[11px] text-muted-foreground">WebGIS 服务接入协议</Label>
+          <div className="grid grid-cols-4 gap-1.5">
+            {(["WMS", "WMTS", "XYZ", "TMS"] as PreviewProtocol[]).map(p => {
+              const enabled = protocolAvailability[p];
+              return (
+                <button
+                  key={p}
+                  type="button"
+                  disabled={!enabled}
+                  onClick={() => setProtocol(p)}
+                  title={enabled ? `切换到 ${p}` : `当前服务未开启 ${p}`}
+                  className={`py-1.5 rounded-md font-mono text-xs font-semibold border transition-all ${
+                    !enabled
+                      ? "bg-secondary/20 border-border/50 text-muted-foreground/40 cursor-not-allowed"
+                      : protocol === p
+                        ? "bg-sky-500/20 border-sky-400 text-sky-200"
+                        : "bg-secondary/40 border-border text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {p}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between text-xs pt-1">
+          <span className="text-muted-foreground">叠加 WFS GeoJSON 矢量层</span>
+          <Switch
+            checked={showWfsOverlay}
+            disabled={!activeService?.enableWfs}
+            onCheckedChange={setShowWfsOverlay}
+          />
+        </div>
+
+        {activeService?.accessMode === "private" && (
+          <div className="space-y-1.5 pt-1">
+            <Label className="text-[11px] text-amber-300 flex items-center gap-1">
+              <KeyRound className="w-3 h-3" /> 私有服务预览密钥 (API Key)
+            </Label>
+            <div className="flex gap-1.5">
+              <input
+                type="password"
+                value={apiKeyDraft}
+                onChange={e => setApiKeyDraft(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === "Enter") setAppliedApiKey(apiKeyDraft.trim());
+                }}
+                placeholder="输入 cp_live_... 密钥"
+                className="flex-1 min-w-0 h-8 px-2.5 rounded-md bg-background border border-amber-500/40 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-amber-400"
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                className="h-8 px-2.5 text-xs shrink-0"
+                onClick={() => setAppliedApiKey(apiKeyDraft.trim())}
+              >
+                应用
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* S-52 Live Rendering Overrides */}
+      <div className="p-4 border-b border-border space-y-3.5">
+        <div className="text-xs font-semibold flex items-center gap-1.5">
+          <Eye className="w-4 h-4 text-cyan-400" />
+          S-52 实时视觉参数
+        </div>
+
+        <div className="space-y-1.5">
+          <Label className="text-[11px] text-muted-foreground">航海配色模式</Label>
+          <div className="grid grid-cols-3 gap-1.5">
+            {(
+              [
+                ["day", "日间"],
+                ["dusk", "黄昏"],
+                ["night", "夜间"],
+              ] as const
+            ).map(([val, lbl]) => (
+              <button
+                key={val}
+                type="button"
+                onClick={() => setPalette(val)}
+                className={`py-1.5 rounded-md text-xs border transition-colors ${
+                  palette === val
+                    ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 font-medium"
+                    : "bg-secondary/40 border-border text-muted-foreground"
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="space-y-1">
+          <div className="flex justify-between text-xs">
+            <span className="text-muted-foreground">安全等深线阈值</span>
+            <span className="font-mono font-semibold text-cyan-300">{safetyContour} m</span>
+          </div>
+          <input
+            type="range"
+            min={2}
+            max={30}
+            value={safetyContour}
+            onChange={e => setSafetyContour(Number(e.target.value))}
+            className="w-full accent-cyan-400"
+          />
+        </div>
+
+        <div className="space-y-1">
+          <div className="flex justify-between text-xs">
+            <span className="text-muted-foreground">海图图层透明度</span>
+            <span className="font-mono font-semibold">{Math.round(opacity * 100)}%</span>
+          </div>
+          <input
+            type="range"
+            min={0.15}
+            max={1}
+            step={0.05}
+            value={opacity}
+            onChange={e => setOpacity(Number(e.target.value))}
+            className="w-full accent-sky-400"
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <Label className="text-[11px] text-muted-foreground">底图切换</Label>
+          <Select value={baseMap} onValueChange={v => setBaseMap(v as BaseMapKind)}>
+            <SelectTrigger className="bg-background border-border text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="carto-dark">Carto Dark 暗色底图</SelectItem>
+              <SelectItem value="osm">OpenStreetMap 标准底图</SelectItem>
+              <SelectItem value="none">纯海图视图（无底图）</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="flex items-center justify-between text-xs">
+          <span className="text-muted-foreground">叠加经纬网格线</span>
+          <Switch checked={showGrid} onCheckedChange={setShowGrid} />
+        </div>
+      </div>
+
+      {/* Split-Screen Swipe Compare */}
+      <div className="p-4 border-b border-border space-y-3">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-semibold flex items-center gap-1.5">
+            <SplitSquareHorizontal className="w-4 h-4 text-amber-400" />
+            双图卷帘对比模式
+          </span>
+          <Switch
+            checked={swipeEnabled}
+            disabled={!activeService}
+            onCheckedChange={setSwipeEnabled}
+          />
+        </div>
+        {swipeEnabled && (
+          <div className="space-y-2.5 rounded-lg bg-secondary/40 border border-border p-3">
+            <p className="text-[11px] text-muted-foreground">
+              拖动或使用方向键移动地图中央滑块，对比左侧 <strong className="text-sky-300">{protocol} ({palette})</strong> 与右侧 <strong className="text-amber-300">{rightPalette}</strong> 渲染效果
+            </p>
+            <div className="space-y-1">
+              <Label className="text-[11px] text-muted-foreground">右侧对比配色</Label>
+              <Select
+                value={rightPalette}
+                onValueChange={v => setRightPalette(v as S52Palette)}
+              >
+                <SelectTrigger className="bg-background border-border text-xs h-8">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="day">日间模式 (Day)</SelectItem>
+                  <SelectItem value="dusk">黄昏模式 (Dusk)</SelectItem>
+                  <SelectItem value="night">夜间模式 (Night)</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Click GetFeatureInfo Tip */}
+      <div className="p-4 text-[11px] text-muted-foreground space-y-1.5">
+        <div className="flex items-center gap-1.5 text-foreground font-medium">
+          <Crosshair className="w-3.5 h-3.5 text-cyan-400" />
+          要素属性点选拾取 (GetFeatureInfo)
+        </div>
+        <p className="leading-relaxed">
+          点击海图任意水深区域、灯塔、浮标、航道或 S-100 格网要素，系统将调用标准 OGC WMS GetFeatureInfo 返回物标属性。
+        </p>
+      </div>
+    </div>
+  );
 
   return (
     <AppShell fullBleed>
       <div className="flex-1 flex min-h-0 relative overflow-hidden">
-        {/* Left Workbench Control Drawer */}
-        <aside className="w-80 shrink-0 border-r border-border bg-card/95 backdrop-blur flex flex-col overflow-y-auto z-20">
-          <div className="p-4 border-b border-border space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold flex items-center gap-1.5">
-                <Layers className="w-4 h-4 text-sky-400" />
-                海图服务与协议切换
-              </span>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={flyToServiceBounds}
-                className="h-6 px-2 text-[11px] text-cyan-300"
-              >
-                <LocateFixed className="w-3 h-3 mr-1" /> 定位图幅
-              </Button>
-            </div>
-
-            {isLoading ? (
-              <div className="flex items-center gap-2 text-xs text-muted-foreground py-2">
-                <Loader2 className="w-4 h-4 animate-spin" /> 加载服务中...
-              </div>
-            ) : (
-              <Select value={selectedCode} onValueChange={setSelectedCode}>
-                <SelectTrigger className="bg-background border-border text-xs">
-                  <SelectValue placeholder="选择运行中的海图服务" />
-                </SelectTrigger>
-                <SelectContent>
-                  {runningServices.map(s => (
-                    <SelectItem key={s.id} value={s.serviceCode}>
-                      {s.serviceCode} · {s.dataset?.code}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
-
-            {/* Protocol Quick Pills */}
-            <div className="space-y-1.5">
-              <Label className="text-[11px] text-muted-foreground">WebGIS 服务接入协议</Label>
-              <div className="grid grid-cols-4 gap-1.5">
-                {(["WMS", "WMTS", "XYZ", "TMS"] as PreviewProtocol[]).map(p => (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => setProtocol(p)}
-                    className={`py-1.5 rounded-md font-mono text-xs font-semibold border transition-all ${
-                      protocol === p
-                        ? "bg-sky-500/20 border-sky-400 text-sky-200"
-                        : "bg-secondary/40 border-border text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    {p}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between text-xs pt-1">
-              <span className="text-muted-foreground">叠加 WFS GeoJSON 矢量层</span>
-              <Switch checked={showWfsOverlay} onCheckedChange={setShowWfsOverlay} />
-            </div>
-
-            {activeService?.accessMode === "private" && (
-              <div className="space-y-1 pt-1">
-                <Label className="text-[11px] text-amber-300">私有服务预览密钥 (API Key)</Label>
-                <input
-                  type="password"
-                  value={previewApiKey}
-                  onChange={e => setPreviewApiKey(e.target.value)}
-                  placeholder="输入 cp_live_... 密钥以预览"
-                  className="w-full h-8 px-2.5 rounded-md bg-background border border-amber-500/40 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-amber-400"
-                />
-              </div>
-            )}
-          </div>
-
-          {/* S-52 Live Rendering Overrides */}
-          <div className="p-4 border-b border-border space-y-3.5">
-            <div className="text-xs font-semibold flex items-center gap-1.5">
-              <Eye className="w-4 h-4 text-cyan-400" />
-              S-52 实时视觉参数
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-[11px] text-muted-foreground">航海配色模式</Label>
-              <div className="grid grid-cols-3 gap-1.5">
-                {(
-                  [
-                    ["day", "日间"],
-                    ["dusk", "黄昏"],
-                    ["night", "夜间"],
-                  ] as const
-                ).map(([val, lbl]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() => setPalette(val)}
-                    className={`py-1.5 rounded-md text-xs border transition-colors ${
-                      palette === val
-                        ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 font-medium"
-                        : "bg-secondary/40 border-border text-muted-foreground"
-                    }`}
-                  >
-                    {lbl}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <div className="flex justify-between text-xs">
-                <span className="text-muted-foreground">安全等深线阈值</span>
-                <span className="font-mono font-semibold text-cyan-300">{safetyContour} m</span>
-              </div>
-              <input
-                type="range"
-                min={2}
-                max={30}
-                value={safetyContour}
-                onChange={e => setSafetyContour(Number(e.target.value))}
-                className="w-full accent-cyan-400"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <div className="flex justify-between text-xs">
-                <span className="text-muted-foreground">海图图层透明度</span>
-                <span className="font-mono font-semibold">{Math.round(opacity * 100)}%</span>
-              </div>
-              <input
-                type="range"
-                min={0.15}
-                max={1}
-                step={0.05}
-                value={opacity}
-                onChange={e => setOpacity(Number(e.target.value))}
-                className="w-full accent-sky-400"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-[11px] text-muted-foreground">底图切换</Label>
-              <Select value={baseMap} onValueChange={v => setBaseMap(v as BaseMapKind)}>
-                <SelectTrigger className="bg-background border-border text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="carto-dark">Carto Dark 暗色底图</SelectItem>
-                  <SelectItem value="osm">OpenStreetMap 标准底图</SelectItem>
-                  <SelectItem value="none">纯海图视图（无底图）</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-muted-foreground">叠加经纬网格线</span>
-              <Switch checked={showGrid} onCheckedChange={setShowGrid} />
-            </div>
-          </div>
-
-          {/* Split-Screen Swipe Compare */}
-          <div className="p-4 border-b border-border space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold flex items-center gap-1.5">
-                <SplitSquareHorizontal className="w-4 h-4 text-amber-400" />
-                双图卷帘对比模式
-              </span>
-              <Switch checked={swipeEnabled} onCheckedChange={setSwipeEnabled} />
-            </div>
-            {swipeEnabled && (
-              <div className="space-y-2.5 rounded-lg bg-secondary/40 border border-border p-3">
-                <p className="text-[11px] text-muted-foreground">
-                  拖动地图中央竖向滑块，对比左侧 <strong className="text-sky-300">{protocol} ({palette})</strong> 与右侧 <strong className="text-amber-300">XYZ ({rightPalette})</strong> 渲染效果
-                </p>
-                <div className="space-y-1">
-                  <Label className="text-[11px] text-muted-foreground">右侧对比配色</Label>
-                  <Select
-                    value={rightPalette}
-                    onValueChange={v => setRightPalette(v as S52Palette)}
-                  >
-                    <SelectTrigger className="bg-background border-border text-xs h-8">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="day">日间模式 (Day)</SelectItem>
-                      <SelectItem value="dusk">黄昏模式 (Dusk)</SelectItem>
-                      <SelectItem value="night">夜间模式 (Night)</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Click GetFeatureInfo Tip */}
-          <div className="p-4 text-[11px] text-muted-foreground space-y-1.5">
-            <div className="flex items-center gap-1.5 text-foreground font-medium">
-              <Crosshair className="w-3.5 h-3.5 text-cyan-400" />
-              要素属性点选拾取 (GetFeatureInfo)
-            </div>
-            <p className="leading-relaxed">
-              直接点击右侧海图任意水深区域、灯塔、浮标、航道或禁航区，系统将实时调用标准 OGC WMS GetFeatureInfo 返回 S-57 物标属性。
-            </p>
-          </div>
+        {/* Desktop Workbench Control Sidebar */}
+        <aside className="hidden lg:flex w-80 shrink-0 border-r border-border bg-card/95 backdrop-blur flex-col z-20">
+          {controlsPanel}
         </aside>
 
-        {/* Main Map Canvas */}
-        <div
-          className="flex-1 relative min-h-[540px]"
-          onMouseMove={handleSwipeMouseMove}
-          onMouseUp={() => setDraggingSwipe(false)}
-          onMouseLeave={() => setDraggingSwipe(false)}
-        >
+        {/* Mobile Collapsible Control Drawer */}
+        {controlsOpen && (
+          <div className="fixed inset-0 z-40 lg:hidden flex">
+            <div
+              className="fixed inset-0 bg-black/60 backdrop-blur-xs"
+              onClick={() => setControlsOpen(false)}
+            />
+            <aside className="relative z-10 w-80 max-w-[85vw] bg-card border-r border-border flex flex-col">
+              {controlsPanel}
+            </aside>
+          </div>
+        )}
+
+        {/* Main Map Canvas (isolated stacking context so Leaflet z-index stays contained) */}
+        <div ref={canvasWrapRef} className="flex-1 relative min-h-[540px] isolate">
           <div ref={mapContainerRef} className="w-full h-full" />
 
-          {/* Split-Screen Draggable Divider Overlay */}
+          {/* Split-Screen Draggable Divider Overlay (Pointer Events + Keyboard Slider) */}
           {swipeEnabled && (
             <div
               className="absolute top-0 bottom-0 z-[500] pointer-events-none"
@@ -669,9 +907,19 @@ export default function Preview() {
             >
               <div className="w-0.5 h-full bg-cyan-400 shadow-[0_0_12px_#22d3ee]" />
               <div
-                onMouseDown={() => setDraggingSwipe(true)}
-                className="pointer-events-auto cursor-ew-resize absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-card border-2 border-cyan-400 flex items-center justify-center shadow-lg"
-                title="左右拖动卷帘对比"
+                role="slider"
+                tabIndex={0}
+                aria-label="双图卷帘对比滑块"
+                aria-valuemin={8}
+                aria-valuemax={92}
+                aria-valuenow={Math.round(swipePos)}
+                onPointerDown={handleSwipePointerDown}
+                onPointerMove={handleSwipePointerMove}
+                onPointerUp={handleSwipePointerUp}
+                onPointerCancel={handleSwipePointerUp}
+                onKeyDown={handleSwipeKeyDown}
+                className="pointer-events-auto touch-none cursor-ew-resize absolute top-1/2 -translate-x-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-card border-2 border-cyan-400 flex items-center justify-center shadow-lg focus:outline-none focus:ring-2 focus:ring-cyan-300"
+                title="左右拖动或按方向键调节卷帘"
               >
                 <SplitSquareHorizontal className="w-4 h-4 text-cyan-300" />
               </div>
@@ -679,24 +927,39 @@ export default function Preview() {
                 左：{protocol} · {palette.toUpperCase()}
               </div>
               <div className="absolute top-3 left-3 px-2 py-0.5 rounded bg-card/90 border border-border text-[10px] font-mono whitespace-nowrap text-amber-300">
-                右：XYZ · {rightPalette.toUpperCase()}
+                右：{rightPalette.toUpperCase()}
               </div>
             </div>
           )}
 
-          {/* Top Floating Active Service HUD Pill */}
-          {activeService && (
-            <div className="absolute top-3 left-3 z-[450] flex flex-wrap items-center gap-2 rounded-lg bg-card/90 backdrop-blur border border-border px-3 py-1.5 text-xs shadow-lg">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              <span className="font-mono font-bold text-cyan-300">{activeService.serviceCode}</span>
-              <Badge className="bg-sky-500/15 text-sky-300 border-sky-500/35 text-[10px] font-mono">
-                {protocol}
-              </Badge>
-              <span className="text-muted-foreground hidden md:inline">
-                安全水深 {safetyContour}m · {palette.toUpperCase()}
-              </span>
-            </div>
-          )}
+          {/* Top Floating Active Service HUD Pill + Mobile Controls Toggle */}
+          <div className="absolute top-3 left-3 z-[450] flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setControlsOpen(true)}
+              className="lg:hidden inline-flex items-center gap-1.5 rounded-lg bg-card/95 backdrop-blur border border-border px-2.5 py-1.5 text-xs font-medium shadow-lg"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-400" />
+              控制面板
+            </button>
+            {activeService && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg bg-card/90 backdrop-blur border border-border px-3 py-1.5 text-xs shadow-lg">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                <span className="font-mono font-bold text-cyan-300">{activeService.serviceCode}</span>
+                <Badge className="bg-sky-500/15 text-sky-300 border-sky-500/35 text-[10px] font-mono">
+                  {protocol}
+                </Badge>
+                <span className="text-muted-foreground hidden md:inline">
+                  安全水深 {safetyContour}m · {palette.toUpperCase()}
+                </span>
+              </div>
+            )}
+            {wfsTruncatedInfo && (
+              <div className="rounded-lg bg-amber-500/15 backdrop-blur border border-amber-500/40 px-2.5 py-1.5 text-[11px] text-amber-200 shadow-lg">
+                WFS 矢量层已截断显示前 {wfsTruncatedInfo.returned} / {wfsTruncatedInfo.matched} 个要素
+              </div>
+            )}
+          </div>
 
           {/* WMS GetFeatureInfo Result Drawer */}
           {(pickingInfo || featureInfo) && (
@@ -707,6 +970,8 @@ export default function Preview() {
                   WMS GetFeatureInfo 属性拾取
                 </div>
                 <button
+                  type="button"
+                  aria-label="关闭属性拾取窗口"
                   onClick={() => setFeatureInfo(null)}
                   className="p-0.5 rounded hover:bg-background text-muted-foreground"
                 >
@@ -718,7 +983,7 @@ export default function Preview() {
                 {pickingInfo ? (
                   <div className="py-6 flex items-center justify-center gap-2 text-muted-foreground">
                     <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
-                    正在空间检索 S-57 物标...
+                    正在空间检索海图物标...
                   </div>
                 ) : featureInfo ? (
                   <>
@@ -768,7 +1033,7 @@ export default function Preview() {
             </div>
           )}
 
-          {/* Bottom Maritime Telemetry Status Bar (Coordinates, DMS, Zoom, Scale) */}
+          {/* Bottom Maritime Telemetry Status Bar */}
           <div className="absolute bottom-3 left-3 z-[450] flex flex-wrap items-center gap-3 rounded-lg bg-card/90 backdrop-blur border border-border px-3 py-1.5 text-[11px] font-mono shadow-lg tabular-nums">
             <span className="flex items-center gap-1.5 text-cyan-300">
               <Compass className="w-3.5 h-3.5" />

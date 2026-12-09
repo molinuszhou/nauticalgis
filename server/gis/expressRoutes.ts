@@ -13,15 +13,19 @@ import {
   serviceMetrics,
   type ChartDataset,
   type GisService,
+  type User,
 } from "../../drizzle/schema";
 import type { GisProtocol, S52Palette, S52RenderOptions } from "../../shared/nautical";
+import { sdk } from "../_core/sdk";
 import { getDb } from "../db";
 import { storagePutPrivate } from "../storage";
 import {
+  buildOwsExceptionXml,
   buildTileJson,
   buildTmsResourceXml,
   buildWfsCapabilitiesXml,
   buildWmsCapabilitiesXml,
+  buildWmsExceptionXml,
   buildWmtsCapabilitiesXml,
 } from "./ogcXml";
 import {
@@ -47,16 +51,64 @@ import {
   tmsYToXyzY,
   type BBox,
 } from "./projections";
-import { renderChartPng, renderChartSvg } from "./s52Renderer";
+import { renderChartPngAsync, renderChartSvg } from "./s52Renderer";
 import {
   buildRenderOptions,
+  computeStyleHash,
   getOrRenderTile,
   invalidateFeatureCache,
   loadDatasetFeatures,
+  queryDatasetFeaturesInBbox,
 } from "./tileEngine";
 
-// Sliding window rate limiter in memory (per API key ID)
+export const LOCAL_UPLOAD_DIR = "/tmp/chartpub-uploads";
+
+type AuthedUploadRequest = Request & { adminUser?: User };
+
+// Express 4 async wrapper so rejected promises always reach centralized error middleware
+function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void>
+) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+function escapeHtml(raw: unknown): string {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatAdminActor(user: User): string {
+  const display = (user.name || user.email || "Admin").trim();
+  return `${display} (${user.openId.slice(0, 12)})`;
+}
+
+// Sliding window rate limiters in memory (per API key ID & per anonymous client IP)
 const rateWindows = new Map<number, { count: number; resetAt: number }>();
+const ipRateWindows = new Map<string, { count: number; resetAt: number }>();
+const MAX_IP_BUCKETS = 10_000;
+
+const PUBLIC_RATE_LIMIT_PER_MIN = Math.max(
+  30,
+  Number(process.env.CHARTPUB_PUBLIC_RATE_LIMIT_PER_MIN || "300") || 300
+);
+
+// Periodically prune expired rate limit buckets to keep memory bounded
+const ratePruneInterval = setInterval(() => {
+  const now = Date.now();
+  for (const [k, b] of rateWindows) {
+    if (b.resetAt <= now) rateWindows.delete(k);
+  }
+  for (const [k, b] of ipRateWindows) {
+    if (b.resetAt <= now) ipRateWindows.delete(k);
+  }
+}, 60_000);
+ratePruneInterval.unref();
 
 function matchDomainPattern(hostname: string, pattern: string): boolean {
   const cleanHost = hostname.toLowerCase();
@@ -70,9 +122,52 @@ function matchDomainPattern(hostname: string, pattern: string): boolean {
 }
 
 function getBaseUrl(req: Request): string {
-  const proto = (req.headers["x-forwarded-proto"] as string)?.split(",")[0]?.trim() || req.protocol || "http";
-  const host = (req.headers["x-forwarded-host"] as string)?.split(",")[0]?.trim() || req.get("host") || "localhost:3000";
+  const configured = process.env.PUBLIC_BASE_URL?.trim();
+  if (configured) {
+    return configured.replace(/\/+$/, "");
+  }
+  const trustProxy = process.env.TRUST_PROXY === "1" || process.env.TRUST_PROXY === "true";
+  const proto = trustProxy
+    ? (req.headers["x-forwarded-proto"] as string)?.split(",")[0]?.trim() || req.protocol || "http"
+    : req.protocol || "http";
+  const host = trustProxy
+    ? (req.headers["x-forwarded-host"] as string)?.split(",")[0]?.trim() || req.get("host") || "localhost:3000"
+    : req.get("host") || "localhost:3000";
   return `${proto}://${host}`;
+}
+
+function extractApiKey(req: Request): string | undefined {
+  const qKey = getQueryParam(req, "api_key", "apikey");
+  if (qKey && qKey.trim()) return qKey.trim();
+  const headerKey = req.headers["x-api-key"];
+  if (typeof headerKey === "string" && headerKey.trim()) return headerKey.trim();
+  if (typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ")) {
+    const token = req.headers.authorization.slice(7).trim();
+    if (token) return token;
+  }
+  return undefined;
+}
+
+function applyGisCacheHeaders(
+  res: Response,
+  service: GisService,
+  apiKeyId: number | undefined,
+  publicMaxAgeSec: number,
+  etag?: string
+) {
+  if (service.accessMode === "private" || apiKeyId !== undefined) {
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Vary", "Authorization, X-API-Key, Origin");
+  } else {
+    res.setHeader(
+      "Cache-Control",
+      `public, max-age=${publicMaxAgeSec}, stale-while-revalidate=60`
+    );
+    res.setHeader("Vary", "Origin");
+  }
+  if (etag) {
+    res.setHeader("ETag", etag);
+  }
 }
 
 function recordMetric(params: {
@@ -115,6 +210,7 @@ interface ResolvedGisContext {
   service: GisService;
   dataset: ChartDataset;
   apiKeyId?: number;
+  rawApiKey?: string;
 }
 
 async function resolveAndAuthorizeService(
@@ -148,7 +244,6 @@ async function resolveAndAuthorizeService(
     return null;
   }
 
-  // Check protocol toggle
   const protoEnabled: Record<GisProtocol, boolean> = {
     WMS: service.enableWms,
     WMTS: service.enableWmts,
@@ -162,18 +257,11 @@ async function resolveAndAuthorizeService(
     return null;
   }
 
-  // Extract optional API Key from query or headers
-  const rawKey =
-    (typeof req.query.api_key === "string" ? req.query.api_key : undefined) ||
-    (typeof req.query.API_KEY === "string" ? req.query.API_KEY : undefined) ||
-    (req.headers["x-api-key"] as string | undefined) ||
-    (req.headers.authorization?.startsWith("Bearer ")
-      ? req.headers.authorization.slice(7).trim()
-      : undefined);
-
+  const rawKey = extractApiKey(req);
   let validatedKeyId: number | undefined;
 
   if (service.accessMode === "private" || rawKey) {
+    res.setHeader("Cache-Control", "private, no-store");
     if (!rawKey) {
       recordMetric({
         serviceId: service.id,
@@ -224,7 +312,6 @@ async function resolveAndAuthorizeService(
       return null;
     }
 
-    // Domain whitelist check (Referer or Origin)
     if (keyRow.allowedDomains.length > 0) {
       const originOrReferer =
         (req.headers.origin as string | undefined) ||
@@ -272,7 +359,7 @@ async function resolveAndAuthorizeService(
       }
     }
 
-    // Rate limiting (sliding 60s window)
+    // Per-API-key sliding 60s rate limit
     const now = Date.now();
     let bucket = rateWindows.get(keyRow.id);
     if (!bucket || bucket.resetAt <= now) {
@@ -284,6 +371,8 @@ async function resolveAndAuthorizeService(
     res.setHeader("X-RateLimit-Limit", String(keyRow.rateLimitPerMin));
     res.setHeader("X-RateLimit-Remaining", String(remaining));
     if (bucket.count > keyRow.rateLimitPerMin) {
+      const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfterSec));
       recordMetric({
         serviceId: service.id,
         protocol,
@@ -310,6 +399,41 @@ async function resolveAndAuthorizeService(
       })
       .where(eq(apiKeys.id, keyRow.id))
       .catch(() => {});
+  } else {
+    // Public endpoint baseline per-IP rate limiting to mitigate unauthenticated tile flood
+    const now = Date.now();
+    const ipKey = req.ip || req.socket.remoteAddress || "unknown";
+    let ipBucket = ipRateWindows.get(ipKey);
+    if (!ipBucket || ipBucket.resetAt <= now) {
+      if (ipRateWindows.size >= MAX_IP_BUCKETS) {
+        const oldestKey = ipRateWindows.keys().next().value;
+        if (oldestKey) ipRateWindows.delete(oldestKey);
+      }
+      ipBucket = { count: 0, resetAt: now + 60_000 };
+      ipRateWindows.set(ipKey, ipBucket);
+    }
+    ipBucket.count += 1;
+    const remaining = Math.max(0, PUBLIC_RATE_LIMIT_PER_MIN - ipBucket.count);
+    res.setHeader("X-RateLimit-Limit", String(PUBLIC_RATE_LIMIT_PER_MIN));
+    res.setHeader("X-RateLimit-Remaining", String(remaining));
+    if (ipBucket.count > PUBLIC_RATE_LIMIT_PER_MIN) {
+      const retryAfterSec = Math.max(1, Math.ceil((ipBucket.resetAt - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfterSec));
+      recordMetric({
+        serviceId: service.id,
+        protocol,
+        operation: "PublicRateLimited",
+        statusCode: 429,
+        latencyMs: 1,
+        cacheHit: false,
+        responseBytes: 0,
+        clientIp: req.ip,
+      });
+      res.status(429).json({
+        error: `Public rate limit exceeded (${PUBLIC_RATE_LIMIT_PER_MIN} req/min). Issue an API Key for higher quotas.`,
+      });
+      return null;
+    }
   }
 
   const dsRows = await db
@@ -322,7 +446,7 @@ async function resolveAndAuthorizeService(
     return null;
   }
 
-  return { service, dataset: dsRows[0], apiKeyId: validatedKeyId };
+  return { service, dataset: dsRows[0], apiKeyId: validatedKeyId, rawApiKey: rawKey };
 }
 
 function getQueryParam(req: Request, ...names: string[]): string | undefined {
@@ -369,7 +493,6 @@ function parseStyleOverridesFromQuery(req: Request): Partial<S52RenderOptions> {
       .split(",")
       .map(s => s.trim())
       .filter(Boolean);
-    // Only override enabledLayers if specific S-57 layer codes (not serviceCode itself) are passed
     const s57Candidate = parts.filter(p => /^[A-Z]{5,6}$/.test(p));
     if (s57Candidate.length > 0) {
       override.enabledLayers = s57Candidate;
@@ -378,12 +501,84 @@ function parseStyleOverridesFromQuery(req: Request): Partial<S52RenderOptions> {
   return override;
 }
 
+function parseWmtsMatrixSetScheme(raw: string): "EPSG:3857" | "EPSG:4326" | null {
+  const norm = raw.trim().toLowerCase();
+  if (norm === "webmercatorquad" || norm === "epsg:3857" || norm === "googlemapscompatible") {
+    return "EPSG:3857";
+  }
+  if (norm === "worldcrs84quad" || norm === "epsg:4326" || norm === "crs84") {
+    return "EPSG:4326";
+  }
+  return null;
+}
+
+function sendWmsException(
+  res: Response,
+  version: string,
+  code: string,
+  message: string,
+  status = 400
+) {
+  res.status(status);
+  res.setHeader("Content-Type", "application/xml; charset=utf-8");
+  res.send(buildWmsExceptionXml(version, code, message));
+}
+
+function sendOwsException(
+  res: Response,
+  code: string,
+  message: string,
+  locator?: string,
+  status = 400
+) {
+  res.status(status);
+  res.setHeader("Content-Type", "application/xml; charset=utf-8");
+  res.send(buildOwsExceptionXml(code, message, locator));
+}
+
+function buildTileEtag(
+  service: GisService,
+  dataset: ChartDataset,
+  scheme: string,
+  z: number,
+  x: number,
+  y: number,
+  styleOverride: Partial<S52RenderOptions>
+): string {
+  const renderOptions = buildRenderOptions(service, styleOverride);
+  const rev = `${dataset.edition}.${dataset.updateNumber}.${new Date(dataset.updatedAt).getTime()}`;
+  const hash = computeStyleHash(renderOptions, {
+    datasetRevision: rev,
+    tileSize: service.tileSize || 256,
+  });
+  return `W/"${service.id}-${scheme}-${z}-${x}-${y}-${hash}"`;
+}
+
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * 1024 * 1024 },
+  limits: { fileSize: 50 * 1024 * 1024, files: 1, fields: 16 },
 });
 
-const LOCAL_UPLOAD_DIR = "/tmp/chartpub-uploads";
+/**
+ * Admin authentication guard executed BEFORE Multer reads multipart bodies.
+ */
+const requireAdminForUpload = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = await sdk.authenticateRequest(req);
+    if (!user) {
+      res.status(401).json({ error: "请先登录管理员账号后再上传海图数据" });
+      return;
+    }
+    if (user.role !== "admin") {
+      res.status(403).json({ error: "仅管理员账号有权上传与入库海图数据" });
+      return;
+    }
+    (req as AuthedUploadRequest).adminUser = user;
+    next();
+  } catch {
+    res.status(401).json({ error: "请先登录管理员账号后再上传海图数据" });
+  }
+});
 
 export function registerGisRoutes(app: Express) {
   // Enable permissive CORS for standard WebGIS clients (Leaflet, OpenLayers, MapLibre, Cesium, QGIS)
@@ -393,7 +588,7 @@ export function registerGisRoutes(app: Express) {
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key");
     res.setHeader(
       "Access-Control-Expose-Headers",
-      "X-Tile-Cache, X-Render-Time-Ms, X-RateLimit-Limit, X-RateLimit-Remaining"
+      "X-Tile-Cache, X-Render-Time-Ms, X-RateLimit-Limit, X-RateLimit-Remaining, Retry-After, ETag"
     );
     if (_req.method === "OPTIONS") {
       res.status(204).end();
@@ -405,97 +600,30 @@ export function registerGisRoutes(app: Express) {
   // =========================================================================
   // 1. OGC WMS 1.1.1 / 1.3.0 Endpoint
   // =========================================================================
-  app.get("/api/gis/wms/:serviceCode", async (req: Request, res: Response) => {
-    const start = Date.now();
-    const { serviceCode } = req.params;
-    const ctx = await resolveAndAuthorizeService(req, res, serviceCode, "WMS");
-    if (!ctx) return;
+  app.get(
+    "/api/gis/wms/:serviceCode",
+    asyncHandler(async (req: Request, res: Response) => {
+      const start = Date.now();
+      const { serviceCode } = req.params;
+      const ctx = await resolveAndAuthorizeService(req, res, serviceCode, "WMS");
+      if (!ctx) return;
 
-    const { service, dataset, apiKeyId } = ctx;
-    const requestType = (getQueryParam(req, "request") ?? "GetCapabilities").toLowerCase();
-    const version = getQueryParam(req, "version") ?? "1.3.0";
-    const baseUrl = getBaseUrl(req);
+      const { service, dataset, apiKeyId } = ctx;
+      const requestType = (getQueryParam(req, "request") ?? "GetCapabilities").toLowerCase();
+      const version = getQueryParam(req, "version") ?? "1.3.0";
+      const baseUrl = getBaseUrl(req);
 
-    if (requestType === "getcapabilities") {
-      const xml = buildWmsCapabilitiesXml(service, dataset, baseUrl, version);
-      const buf = Buffer.from(xml, "utf-8");
-      res.setHeader("Content-Type", "application/xml; charset=utf-8");
-      res.setHeader("X-Render-Time-Ms", String(Date.now() - start));
-      res.send(buf);
-      recordMetric({
-        serviceId: service.id,
-        protocol: "WMS",
-        operation: "GetCapabilities",
-        statusCode: 200,
-        latencyMs: Date.now() - start,
-        cacheHit: false,
-        responseBytes: buf.length,
-        apiKeyId,
-        clientIp: req.ip,
-      });
-      return;
-    }
-
-    if (requestType === "getmap") {
-      const bboxStr = getQueryParam(req, "bbox");
-      const crsRaw = (getQueryParam(req, "crs", "srs") ?? "EPSG:3857").toUpperCase();
-      const rawW = Number(getQueryParam(req, "width") ?? 512);
-      const rawH = Number(getQueryParam(req, "height") ?? 512);
-      const width = Number.isFinite(rawW) ? Math.max(64, Math.min(2048, Math.round(rawW))) : 512;
-      const height = Number.isFinite(rawH) ? Math.max(64, Math.min(2048, Math.round(rawH))) : 512;
-      const format = (getQueryParam(req, "format") ?? "image/png").toLowerCase();
-      const transparent = (getQueryParam(req, "transparent") ?? "true").toLowerCase() !== "false";
-
-      let bbox4326: BBox;
-      if (bboxStr) {
-        const parsed = parseWmsBboxTo4326(bboxStr, crsRaw, version);
-        if (!parsed) {
-          res.status(400).json({ error: "Invalid WMS BBOX parameter" });
-          return;
-        }
-        bbox4326 = parsed;
-      } else {
-        bbox4326 = [dataset.bboxMinLon, dataset.bboxMinLat, dataset.bboxMaxLon, dataset.bboxMaxLat];
-      }
-
-      const dsBbox: BBox = [
-        dataset.bboxMinLon,
-        dataset.bboxMinLat,
-        dataset.bboxMaxLon,
-        dataset.bboxMaxLat,
-      ];
-
-      const allFeatures = await loadDatasetFeatures(dataset.id);
-      const visibleFeatures = bboxesIntersect(bbox4326, dsBbox)
-        ? allFeatures.filter(f =>
-            bboxesIntersect([f.minLon, f.minLat, f.maxLon, f.maxLat], bbox4326)
-          )
-        : [];
-
-      const renderOptions = buildRenderOptions(service, parseStyleOverridesFromQuery(req));
-      const crs: "EPSG:3857" | "EPSG:4326" =
-        crsRaw === "EPSG:4326" ? "EPSG:4326" : "EPSG:3857";
-
-      if (format.includes("svg")) {
-        const svg = renderChartSvg({
-          bbox4326,
-          width,
-          height,
-          crs,
-          transparent,
-          features: visibleFeatures,
-          datasetBbox: dsBbox,
-          options: renderOptions,
-        });
-        const buf = Buffer.from(svg, "utf-8");
-        res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
-        res.setHeader("X-Tile-Cache", "MISS");
+      if (requestType === "getcapabilities") {
+        const xml = buildWmsCapabilitiesXml(service, dataset, baseUrl, version);
+        const buf = Buffer.from(xml, "utf-8");
+        res.setHeader("Content-Type", "application/xml; charset=utf-8");
+        applyGisCacheHeaders(res, service, apiKeyId, 60);
         res.setHeader("X-Render-Time-Ms", String(Date.now() - start));
         res.send(buf);
         recordMetric({
           serviceId: service.id,
           protocol: "WMS",
-          operation: "GetMap",
+          operation: "GetCapabilities",
           statusCode: 200,
           latencyMs: Date.now() - start,
           cacheHit: false,
@@ -506,253 +634,387 @@ export function registerGisRoutes(app: Express) {
         return;
       }
 
-      const png = renderChartPng({
-        bbox4326,
-        width,
-        height,
-        crs,
-        transparent,
-        features: visibleFeatures,
-        datasetBbox: dsBbox,
-        options: renderOptions,
-      });
-
-      res.setHeader("Content-Type", "image/png");
-      res.setHeader("Cache-Control", "public, max-age=120");
-      res.setHeader("X-Tile-Cache", "DYNAMIC");
-      res.setHeader("X-Render-Time-Ms", String(Date.now() - start));
-      res.send(png);
-      recordMetric({
-        serviceId: service.id,
-        protocol: "WMS",
-        operation: "GetMap",
-        statusCode: 200,
-        latencyMs: Date.now() - start,
-        cacheHit: false,
-        responseBytes: png.length,
-        apiKeyId,
-        clientIp: req.ip,
-      });
-      return;
-    }
-
-    if (requestType === "getfeatureinfo") {
-      const bboxStr = getQueryParam(req, "bbox");
-      const crsRaw = (getQueryParam(req, "crs", "srs") ?? "EPSG:4326").toUpperCase();
-      const width = Math.max(1, Number(getQueryParam(req, "width") ?? 256));
-      const height = Math.max(1, Number(getQueryParam(req, "height") ?? 256));
-      const px = Number(getQueryParam(req, "i", "x") ?? width / 2);
-      const py = Number(getQueryParam(req, "j", "y") ?? height / 2);
-      const infoFormat = (getQueryParam(req, "info_format") ?? "application/json").toLowerCase();
-
-      const bbox4326: BBox = bboxStr
-        ? parseWmsBboxTo4326(bboxStr, crsRaw, version) ?? [
-            dataset.bboxMinLon,
-            dataset.bboxMinLat,
-            dataset.bboxMaxLon,
-            dataset.bboxMaxLat,
-          ]
-        : [dataset.bboxMinLon, dataset.bboxMinLat, dataset.bboxMaxLon, dataset.bboxMaxLat];
-
-      // Convert pixel (i,j) to geographic (lon, lat)
-      let lon: number;
-      let lat: number;
-      if (crsRaw === "EPSG:3857" || crsRaw === "EPSG:900913") {
-        const [minMx, minMy] = lonLatToMercator(bbox4326[0], bbox4326[1]);
-        const [maxMx, maxMy] = lonLatToMercator(bbox4326[2], bbox4326[3]);
-        const mx = minMx + (px / width) * (maxMx - minMx);
-        const my = maxMy - (py / height) * (maxMy - minMy);
-        [lon, lat] = mercatorToLonLat(mx, my);
-      } else {
-        lon = bbox4326[0] + (px / width) * (bbox4326[2] - bbox4326[0]);
-        lat = bbox4326[3] - (py / height) * (bbox4326[3] - bbox4326[1]);
-      }
-      const degPerPx = Math.max(
-        (bbox4326[2] - bbox4326[0]) / width,
-        (bbox4326[3] - bbox4326[1]) / height
-      );
-      const toleranceDeg = Math.max(0.008, degPerPx * 14);
-
-      const allFeatures = await loadDatasetFeatures(dataset.id);
-      const queryLayersParam = getQueryParam(req, "query_layers", "layers");
-      let candidateFeatures = allFeatures;
-      if (queryLayersParam) {
-        const wanted = queryLayersParam
-          .split(",")
-          .map(s => s.trim().toUpperCase())
-          .filter(p => /^[A-Z]{5,6}$/.test(p));
-        if (wanted.length > 0) {
-          const wantedSet = new Set(wanted);
-          candidateFeatures = allFeatures.filter(f => wantedSet.has(f.layerCode.toUpperCase()));
+      if (requestType === "getmap") {
+        const bboxStr = getQueryParam(req, "bbox");
+        const crsRaw = (getQueryParam(req, "crs", "srs") ?? "EPSG:3857").toUpperCase();
+        const rawW = Number(getQueryParam(req, "width") ?? 512);
+        const rawH = Number(getQueryParam(req, "height") ?? 512);
+        if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW <= 0 || rawH <= 0) {
+          sendWmsException(res, version, "InvalidParameterValue", "WMS WIDTH and HEIGHT must be positive numbers");
+          return;
         }
+        const width = Math.max(64, Math.min(2048, Math.round(rawW)));
+        const height = Math.max(64, Math.min(2048, Math.round(rawH)));
+        const format = (getQueryParam(req, "format") ?? "image/png").toLowerCase();
+        if (!format.includes("png") && !format.includes("svg")) {
+          sendWmsException(res, version, "InvalidFormat", `Unsupported WMS FORMAT '${format}'. Supported: image/png, image/svg+xml`);
+          return;
+        }
+        const transparent = (getQueryParam(req, "transparent") ?? "true").toLowerCase() !== "false";
+
+        let bbox4326: BBox;
+        if (bboxStr) {
+          const parsed = parseWmsBboxTo4326(bboxStr, crsRaw, version);
+          if (!parsed) {
+            sendWmsException(res, version, "InvalidParameterValue", `Invalid WMS BBOX or unsupported CRS '${crsRaw}'`);
+            return;
+          }
+          bbox4326 = parsed;
+        } else {
+          bbox4326 = [dataset.bboxMinLon, dataset.bboxMinLat, dataset.bboxMaxLon, dataset.bboxMaxLat];
+        }
+
+        const dsBbox: BBox = [
+          dataset.bboxMinLon,
+          dataset.bboxMinLat,
+          dataset.bboxMaxLon,
+          dataset.bboxMaxLat,
+        ];
+
+        const renderOptions = buildRenderOptions(service, parseStyleOverridesFromQuery(req));
+        const visibleFeatures = bboxesIntersect(bbox4326, dsBbox)
+          ? dataset.featureCount > 2500
+            ? await queryDatasetFeaturesInBbox(dataset.id, bbox4326, renderOptions.enabledLayers)
+            : (await loadDatasetFeatures(dataset.id)).filter(f =>
+                bboxesIntersect([f.minLon, f.minLat, f.maxLon, f.maxLat], bbox4326)
+              )
+          : [];
+
+        const crs: "EPSG:3857" | "EPSG:4326" =
+          crsRaw === "EPSG:4326" || crsRaw === "CRS:84" ? "EPSG:4326" : "EPSG:3857";
+
+        if (format.includes("svg")) {
+          const svg = renderChartSvg({
+            bbox4326,
+            width,
+            height,
+            crs,
+            transparent,
+            features: visibleFeatures,
+            datasetBbox: dsBbox,
+            options: renderOptions,
+          });
+          const buf = Buffer.from(svg, "utf-8");
+          res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+          applyGisCacheHeaders(res, service, apiKeyId, 120);
+          res.setHeader("X-Tile-Cache", "DYNAMIC");
+          res.setHeader("X-Render-Time-Ms", String(Date.now() - start));
+          res.send(buf);
+          recordMetric({
+            serviceId: service.id,
+            protocol: "WMS",
+            operation: "GetMap",
+            statusCode: 200,
+            latencyMs: Date.now() - start,
+            cacheHit: false,
+            responseBytes: buf.length,
+            apiKeyId,
+            clientIp: req.ip,
+          });
+          return;
+        }
+
+        const png = await renderChartPngAsync({
+          bbox4326,
+          width,
+          height,
+          crs,
+          transparent,
+          features: visibleFeatures,
+          datasetBbox: dsBbox,
+          options: renderOptions,
+        });
+
+        res.setHeader("Content-Type", "image/png");
+        applyGisCacheHeaders(res, service, apiKeyId, 120);
+        res.setHeader("X-Tile-Cache", "DYNAMIC");
+        res.setHeader("X-Render-Time-Ms", String(Date.now() - start));
+        res.send(png);
+        recordMetric({
+          serviceId: service.id,
+          protocol: "WMS",
+          operation: "GetMap",
+          statusCode: 200,
+          latencyMs: Date.now() - start,
+          cacheHit: false,
+          responseBytes: png.length,
+          apiKeyId,
+          clientIp: req.ip,
+        });
+        return;
       }
-      const hits = queryFeaturesAtPoint(candidateFeatures, lon, lat, toleranceDeg);
 
-      const payload = {
-        type: "FeatureCollection",
-        queryPoint: { lon: Number(lon.toFixed(6)), lat: Number(lat.toFixed(6)) },
-        serviceCode: service.serviceCode,
-        datasetCode: dataset.code,
-        totalFeatures: hits.length,
-        features: hits.map(h => ({
-          type: "Feature",
-          id: h.featureUid,
-          layer: h.layerCode,
-          name: h.name,
-          geometry: h.geometry,
-          properties: h.properties,
-        })),
-      };
+      if (requestType === "getfeatureinfo") {
+        const bboxStr = getQueryParam(req, "bbox");
+        const crsRaw = (getQueryParam(req, "crs", "srs") ?? "EPSG:4326").toUpperCase();
+        const width = Number(getQueryParam(req, "width") ?? 256);
+        const height = Number(getQueryParam(req, "height") ?? 256);
+        const px = Number(getQueryParam(req, "i", "x") ?? width / 2);
+        const py = Number(getQueryParam(req, "j", "y") ?? height / 2);
+        const featureCountRaw = Number(getQueryParam(req, "feature_count") ?? 10);
+        const maxFeatures = Number.isFinite(featureCountRaw)
+          ? Math.max(1, Math.min(50, Math.round(featureCountRaw)))
+          : 10;
+        const infoFormat = (getQueryParam(req, "info_format") ?? "application/json").toLowerCase();
 
-      let outBuf: Buffer;
-      if (infoFormat.includes("html")) {
-        const rows = hits
-          .map(
-            h =>
-              `<tr><td>${h.layerCode}</td><td>${h.name ?? h.featureUid}</td><td><code>${JSON.stringify(h.properties)}</code></td></tr>`
-          )
-          .join("");
-        const html = `<!doctype html><html><body><h3>WMS GetFeatureInfo (${service.serviceCode})</h3><p>Point: ${lon.toFixed(5)}, ${lat.toFixed(5)}</p><table border="1" cellpadding="6"><thead><tr><th>OBJL</th><th>Name</th><th>Attributes</th></tr></thead><tbody>${rows || '<tr><td colspan="3">No features found</td></tr>'}</tbody></table></body></html>`;
-        res.setHeader("Content-Type", "text/html; charset=utf-8");
-        outBuf = Buffer.from(html, "utf-8");
-      } else if (infoFormat.includes("plain")) {
-        const txt = hits
-          .map(h => `[${h.layerCode}] ${h.name}: ${JSON.stringify(h.properties)}`)
-          .join("\n");
-        res.setHeader("Content-Type", "text/plain; charset=utf-8");
-        outBuf = Buffer.from(txt || "No features at queried location", "utf-8");
-      } else {
-        res.setHeader("Content-Type", "application/json; charset=utf-8");
-        outBuf = Buffer.from(JSON.stringify(payload, null, 2), "utf-8");
+        if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+          sendWmsException(res, version, "InvalidParameterValue", "Invalid WIDTH/HEIGHT for GetFeatureInfo");
+          return;
+        }
+        if (!Number.isFinite(px) || !Number.isFinite(py) || px < 0 || py < 0 || px > width || py > height) {
+          sendWmsException(res, version, "InvalidPoint", "Query point (I/J or X/Y) is outside image bounds");
+          return;
+        }
+
+        let bbox4326: BBox;
+        if (bboxStr) {
+          const parsed = parseWmsBboxTo4326(bboxStr, crsRaw, version);
+          if (!parsed) {
+            sendWmsException(res, version, "InvalidParameterValue", "Invalid BBOX or unsupported CRS for GetFeatureInfo");
+            return;
+          }
+          bbox4326 = parsed;
+        } else {
+          bbox4326 = [dataset.bboxMinLon, dataset.bboxMinLat, dataset.bboxMaxLon, dataset.bboxMaxLat];
+        }
+
+        let lon: number;
+        let lat: number;
+        if (crsRaw === "EPSG:3857" || crsRaw === "EPSG:900913") {
+          const [minMx, minMy] = lonLatToMercator(bbox4326[0], bbox4326[1]);
+          const [maxMx, maxMy] = lonLatToMercator(bbox4326[2], bbox4326[3]);
+          const mx = minMx + (px / width) * (maxMx - minMx);
+          const my = maxMy - (py / height) * (maxMy - minMy);
+          [lon, lat] = mercatorToLonLat(mx, my);
+        } else {
+          lon = bbox4326[0] + (px / width) * (bbox4326[2] - bbox4326[0]);
+          lat = bbox4326[3] - (py / height) * (bbox4326[3] - bbox4326[1]);
+        }
+        const degPerPx = Math.max(
+          (bbox4326[2] - bbox4326[0]) / width,
+          (bbox4326[3] - bbox4326[1]) / height
+        );
+        const toleranceDeg = Math.max(0.008, degPerPx * 14);
+
+        const queryLayersParam = getQueryParam(req, "query_layers", "layers");
+        let wantedLayers: string[] | undefined;
+        if (queryLayersParam) {
+          const wanted = queryLayersParam
+            .split(",")
+            .map(s => s.trim().toUpperCase())
+            .filter(p => /^[A-Z]{5,6}$/.test(p));
+          if (wanted.length > 0) wantedLayers = wanted;
+        }
+
+        const queryBbox: BBox = [
+          Math.max(-180, lon - toleranceDeg),
+          Math.max(-90, lat - toleranceDeg),
+          Math.min(180, lon + toleranceDeg),
+          Math.min(90, lat + toleranceDeg),
+        ];
+
+        let candidateFeatures =
+          dataset.featureCount > 2500
+            ? await queryDatasetFeaturesInBbox(dataset.id, queryBbox, wantedLayers)
+            : await loadDatasetFeatures(dataset.id);
+
+        if (wantedLayers && dataset.featureCount <= 2500) {
+          const wantedSet = new Set(wantedLayers);
+          candidateFeatures = candidateFeatures.filter(f =>
+            wantedSet.has(f.layerCode.toUpperCase())
+          );
+        }
+        const hits = queryFeaturesAtPoint(candidateFeatures, lon, lat, toleranceDeg, maxFeatures);
+
+        const payload = {
+          type: "FeatureCollection",
+          queryPoint: { lon: Number(lon.toFixed(6)), lat: Number(lat.toFixed(6)) },
+          serviceCode: service.serviceCode,
+          datasetCode: dataset.code,
+          totalFeatures: hits.length,
+          features: hits.map(h => ({
+            type: "Feature",
+            id: h.featureUid,
+            layer: h.layerCode,
+            name: h.name,
+            geometry: h.geometry,
+            properties: h.properties,
+          })),
+        };
+
+        let outBuf: Buffer;
+        if (infoFormat.includes("html")) {
+          const rows = hits
+            .map(
+              h =>
+                `<tr><td>${escapeHtml(h.layerCode)}</td><td>${escapeHtml(h.name ?? h.featureUid)}</td><td><code>${escapeHtml(JSON.stringify(h.properties))}</code></td></tr>`
+            )
+            .join("");
+          const html = `<!doctype html><html><head><meta charset="utf-8"><title>WMS GetFeatureInfo</title></head><body><h3>WMS GetFeatureInfo (${escapeHtml(service.serviceCode)})</h3><p>Point: ${lon.toFixed(5)}, ${lat.toFixed(5)}</p><table border="1" cellpadding="6"><thead><tr><th>OBJL</th><th>Name</th><th>Attributes</th></tr></thead><tbody>${rows || '<tr><td colspan="3">No features found</td></tr>'}</tbody></table></body></html>`;
+          res.setHeader("Content-Type", "text/html; charset=utf-8");
+          res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+          outBuf = Buffer.from(html, "utf-8");
+        } else if (infoFormat.includes("plain")) {
+          const txt = hits
+            .map(h => `[${h.layerCode}] ${h.name}: ${JSON.stringify(h.properties)}`)
+            .join("\n");
+          res.setHeader("Content-Type", "text/plain; charset=utf-8");
+          outBuf = Buffer.from(txt || "No features at queried location", "utf-8");
+        } else {
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          outBuf = Buffer.from(JSON.stringify(payload, null, 2), "utf-8");
+        }
+
+        applyGisCacheHeaders(res, service, apiKeyId, 30);
+        res.setHeader("X-Render-Time-Ms", String(Date.now() - start));
+        res.send(outBuf);
+        recordMetric({
+          serviceId: service.id,
+          protocol: "WMS",
+          operation: "GetFeatureInfo",
+          statusCode: 200,
+          latencyMs: Date.now() - start,
+          cacheHit: false,
+          responseBytes: outBuf.length,
+          apiKeyId,
+          clientIp: req.ip,
+        });
+        return;
       }
 
-      res.setHeader("X-Render-Time-Ms", String(Date.now() - start));
-      res.send(outBuf);
-      recordMetric({
-        serviceId: service.id,
-        protocol: "WMS",
-        operation: "GetFeatureInfo",
-        statusCode: 200,
-        latencyMs: Date.now() - start,
-        cacheHit: false,
-        responseBytes: outBuf.length,
-        apiKeyId,
-        clientIp: req.ip,
-      });
-      return;
-    }
-
-    res.status(400).json({ error: `Unsupported WMS REQUEST '${requestType}'` });
-  });
+      sendWmsException(res, version, "OperationNotSupported", `Unsupported WMS REQUEST '${requestType}'`);
+    })
+  );
 
   // =========================================================================
   // 2. OGC WMTS 1.0.0 KVP Endpoint (GetCapabilities + GetTile)
   // =========================================================================
-  app.get("/api/gis/wmts/:serviceCode", async (req: Request, res: Response) => {
-    const start = Date.now();
-    const { serviceCode } = req.params;
-    const ctx = await resolveAndAuthorizeService(req, res, serviceCode, "WMTS");
-    if (!ctx) return;
-    const { service, dataset, apiKeyId } = ctx;
-    const requestType = (getQueryParam(req, "request") ?? "GetCapabilities").toLowerCase();
+  app.get(
+    "/api/gis/wmts/:serviceCode",
+    asyncHandler(async (req: Request, res: Response) => {
+      const start = Date.now();
+      const { serviceCode } = req.params;
+      const ctx = await resolveAndAuthorizeService(req, res, serviceCode, "WMTS");
+      if (!ctx) return;
+      const { service, dataset, apiKeyId } = ctx;
+      const requestType = (getQueryParam(req, "request") ?? "GetCapabilities").toLowerCase();
 
-    if (requestType === "getcapabilities") {
-      const xml = buildWmtsCapabilitiesXml(service, dataset, getBaseUrl(req));
-      const buf = Buffer.from(xml, "utf-8");
-      res.setHeader("Content-Type", "application/xml; charset=utf-8");
-      res.setHeader("X-Render-Time-Ms", String(Date.now() - start));
-      res.send(buf);
-      recordMetric({
-        serviceId: service.id,
-        protocol: "WMTS",
-        operation: "GetCapabilities",
-        statusCode: 200,
-        latencyMs: Date.now() - start,
-        cacheHit: false,
-        responseBytes: buf.length,
-        apiKeyId,
-        clientIp: req.ip,
-      });
-      return;
-    }
-
-    if (requestType === "gettile") {
-      const tms = (getQueryParam(req, "tilematrixset") ?? "WebMercatorQuad").toLowerCase();
-      const scheme: "EPSG:3857" | "EPSG:4326" =
-        tms.includes("4326") || tms.includes("crs84") ? "EPSG:4326" : "EPSG:3857";
-      const zRaw = getQueryParam(req, "tilematrix") ?? "8";
-      const z = Number(zRaw.includes(":") ? zRaw.split(":").pop() : zRaw);
-      const y = Number(getQueryParam(req, "tilerow") ?? "0");
-      const x = Number(getQueryParam(req, "tilecol") ?? "0");
-
-      const maxCol = scheme === "EPSG:4326" ? Math.pow(2, z + 1) : Math.pow(2, z);
-      const maxRow = Math.pow(2, z);
-      if (
-        !Number.isInteger(z) ||
-        !Number.isInteger(x) ||
-        !Number.isInteger(y) ||
-        z < 0 ||
-        z > 18 ||
-        x < 0 ||
-        y < 0 ||
-        x >= maxCol ||
-        y >= maxRow
-      ) {
-        res.status(400).json({ error: "Invalid TileMatrix/TileRow/TileCol" });
+      if (requestType === "getcapabilities") {
+        const xml = buildWmtsCapabilitiesXml(service, dataset, getBaseUrl(req));
+        const buf = Buffer.from(xml, "utf-8");
+        res.setHeader("Content-Type", "application/xml; charset=utf-8");
+        applyGisCacheHeaders(res, service, apiKeyId, 60);
+        res.setHeader("X-Render-Time-Ms", String(Date.now() - start));
+        res.send(buf);
+        recordMetric({
+          serviceId: service.id,
+          protocol: "WMTS",
+          operation: "GetCapabilities",
+          statusCode: 200,
+          latencyMs: Date.now() - start,
+          cacheHit: false,
+          responseBytes: buf.length,
+          apiKeyId,
+          clientIp: req.ip,
+        });
         return;
       }
 
-      const tile = await getOrRenderTile({
-        service,
-        dataset,
-        scheme,
-        z,
-        x,
-        y,
-        styleOverride: parseStyleOverridesFromQuery(req),
-      });
+      if (requestType === "gettile") {
+        const tmsRaw = getQueryParam(req, "tilematrixset") ?? "WebMercatorQuad";
+        const scheme = parseWmtsMatrixSetScheme(tmsRaw);
+        if (!scheme) {
+          sendOwsException(res, "InvalidParameterValue", `Unsupported TileMatrixSet '${tmsRaw}'`, "TileMatrixSet");
+          return;
+        }
+        const zRaw = getQueryParam(req, "tilematrix") ?? "8";
+        const z = Number(zRaw.includes(":") ? zRaw.split(":").pop() : zRaw);
+        const y = Number(getQueryParam(req, "tilerow") ?? "0");
+        const x = Number(getQueryParam(req, "tilecol") ?? "0");
 
-      res.setHeader("Content-Type", tile.contentType);
-      res.setHeader("Cache-Control", "public, max-age=300");
-      res.setHeader("X-Tile-Cache", tile.cacheHit ? "HIT" : "MISS");
-      res.setHeader("X-Render-Time-Ms", String(tile.renderMs));
-      res.send(tile.buffer);
-      recordMetric({
-        serviceId: service.id,
-        protocol: "WMTS",
-        operation: "GetTile",
-        statusCode: 200,
-        latencyMs: tile.renderMs,
-        cacheHit: tile.cacheHit,
-        responseBytes: tile.buffer.length,
-        apiKeyId,
-        clientIp: req.ip,
-      });
-      return;
-    }
+        const maxCol = scheme === "EPSG:4326" ? Math.pow(2, z + 1) : Math.pow(2, z);
+        const maxRow = Math.pow(2, z);
+        if (
+          !Number.isInteger(z) ||
+          !Number.isInteger(x) ||
+          !Number.isInteger(y) ||
+          z < 0 ||
+          z > 18 ||
+          x < 0 ||
+          y < 0 ||
+          x >= maxCol ||
+          y >= maxRow
+        ) {
+          sendOwsException(res, "TileOutOfRange", "Invalid TileMatrix/TileRow/TileCol coordinates");
+          return;
+        }
 
-    res.status(400).json({ error: `Unsupported WMTS REQUEST '${requestType}'` });
-  });
+        const styleOverride = parseStyleOverridesFromQuery(req);
+        const etag = buildTileEtag(service, dataset, scheme, z, x, y, styleOverride);
+        if (service.accessMode === "public" && !apiKeyId && req.headers["if-none-match"] === etag) {
+          applyGisCacheHeaders(res, service, apiKeyId, 300, etag);
+          res.status(304).end();
+          return;
+        }
+
+        const tile = await getOrRenderTile({
+          service,
+          dataset,
+          scheme,
+          z,
+          x,
+          y,
+          styleOverride,
+        });
+
+        res.setHeader("Content-Type", tile.contentType);
+        applyGisCacheHeaders(res, service, apiKeyId, 300, etag);
+        res.setHeader("X-Tile-Cache", tile.cacheHit ? "HIT" : "MISS");
+        res.setHeader("X-Render-Time-Ms", String(tile.renderMs));
+        res.send(tile.buffer);
+        recordMetric({
+          serviceId: service.id,
+          protocol: "WMTS",
+          operation: "GetTile",
+          statusCode: 200,
+          latencyMs: tile.renderMs,
+          cacheHit: tile.cacheHit,
+          responseBytes: tile.buffer.length,
+          apiKeyId,
+          clientIp: req.ip,
+        });
+        return;
+      }
+
+      sendOwsException(res, "OperationNotSupported", `Unsupported WMTS REQUEST '${requestType}'`, "request");
+    })
+  );
 
   // =========================================================================
   // 3. OGC WMTS 1.0.0 RESTful Endpoint: /:serviceCode/:tileMatrixSet/:z/:row/:col.png
   // =========================================================================
   app.get(
     "/api/gis/wmts/:serviceCode/:tileMatrixSet/:z/:row/:col.:ext",
-    async (req: Request, res: Response) => {
-      const { serviceCode, tileMatrixSet, z: zStr, row: yStr, col: xStr } = req.params;
+    asyncHandler(async (req: Request, res: Response) => {
+      const { serviceCode, tileMatrixSet, z: zStr, row: yStr, col: xStr, ext } = req.params;
       const ctx = await resolveAndAuthorizeService(req, res, serviceCode, "WMTS");
       if (!ctx) return;
       const { service, dataset, apiKeyId } = ctx;
 
+      if (ext.toLowerCase() !== "png") {
+        sendOwsException(res, "InvalidParameterValue", `Unsupported tile extension '.${ext}'. Only '.png' is supported`, "format");
+        return;
+      }
+
+      const scheme = parseWmtsMatrixSetScheme(tileMatrixSet);
+      if (!scheme) {
+        sendOwsException(res, "InvalidParameterValue", `Unsupported TileMatrixSet '${tileMatrixSet}'`, "TileMatrixSet");
+        return;
+      }
+
       const z = Number(zStr);
       const y = Number(yStr);
       const x = Number(xStr);
-      const scheme: "EPSG:3857" | "EPSG:4326" =
-        tileMatrixSet.toLowerCase().includes("4326") ||
-        tileMatrixSet.toLowerCase().includes("crs84")
-          ? "EPSG:4326"
-          : "EPSG:3857";
       const maxCol = scheme === "EPSG:4326" ? Math.pow(2, z + 1) : Math.pow(2, z);
       const maxRow = Math.pow(2, z);
       if (
@@ -766,7 +1028,15 @@ export function registerGisRoutes(app: Express) {
         x >= maxCol ||
         y >= maxRow
       ) {
-        res.status(400).json({ error: "Invalid WMTS RESTful coordinates" });
+        sendOwsException(res, "TileOutOfRange", "Invalid WMTS RESTful coordinates");
+        return;
+      }
+
+      const styleOverride = parseStyleOverridesFromQuery(req);
+      const etag = buildTileEtag(service, dataset, scheme, z, x, y, styleOverride);
+      if (service.accessMode === "public" && !apiKeyId && req.headers["if-none-match"] === etag) {
+        applyGisCacheHeaders(res, service, apiKeyId, 300, etag);
+        res.status(304).end();
         return;
       }
 
@@ -777,11 +1047,11 @@ export function registerGisRoutes(app: Express) {
         z,
         x,
         y,
-        styleOverride: parseStyleOverridesFromQuery(req),
+        styleOverride,
       });
 
       res.setHeader("Content-Type", tile.contentType);
-      res.setHeader("Cache-Control", "public, max-age=300");
+      applyGisCacheHeaders(res, service, apiKeyId, 300, etag);
       res.setHeader("X-Tile-Cache", tile.cacheHit ? "HIT" : "MISS");
       res.setHeader("X-Render-Time-Ms", String(tile.renderMs));
       res.send(tile.buffer);
@@ -796,170 +1066,206 @@ export function registerGisRoutes(app: Express) {
         apiKeyId,
         clientIp: req.ip,
       });
-    }
+    })
   );
 
   // =========================================================================
   // 4. XYZ Tile Pyramid Endpoint: /:serviceCode/:z/:x/:y.png
   // =========================================================================
-  app.get("/api/gis/xyz/:serviceCode/:z/:x/:y.:ext", async (req: Request, res: Response) => {
-    const { serviceCode, z: zStr, x: xStr, y: yStr } = req.params;
-    const ctx = await resolveAndAuthorizeService(req, res, serviceCode, "XYZ");
-    if (!ctx) return;
-    const { service, dataset, apiKeyId } = ctx;
+  app.get(
+    "/api/gis/xyz/:serviceCode/:z/:x/:y.:ext",
+    asyncHandler(async (req: Request, res: Response) => {
+      const { serviceCode, z: zStr, x: xStr, y: yStr, ext } = req.params;
+      const ctx = await resolveAndAuthorizeService(req, res, serviceCode, "XYZ");
+      if (!ctx) return;
+      const { service, dataset, apiKeyId } = ctx;
 
-    const z = Number(zStr);
-    const x = Number(xStr);
-    const y = Number(yStr);
-    const maxTiles = Math.pow(2, z);
-    if (
-      !Number.isInteger(z) ||
-      !Number.isInteger(x) ||
-      !Number.isInteger(y) ||
-      z < 0 ||
-      z > 18 ||
-      x < 0 ||
-      y < 0 ||
-      x >= maxTiles ||
-      y >= maxTiles
-    ) {
-      res.status(400).json({ error: "Invalid XYZ tile coordinates" });
-      return;
-    }
+      if (ext.toLowerCase() !== "png") {
+        res.status(400).json({ error: `Unsupported tile extension '.${ext}'. Only '.png' is supported.` });
+        return;
+      }
 
-    const tile = await getOrRenderTile({
-      service,
-      dataset,
-      scheme: "EPSG:3857",
-      z,
-      x,
-      y,
-      styleOverride: parseStyleOverridesFromQuery(req),
-    });
+      const z = Number(zStr);
+      const x = Number(xStr);
+      const y = Number(yStr);
+      const maxTiles = Math.pow(2, z);
+      if (
+        !Number.isInteger(z) ||
+        !Number.isInteger(x) ||
+        !Number.isInteger(y) ||
+        z < 0 ||
+        z > 18 ||
+        x < 0 ||
+        y < 0 ||
+        x >= maxTiles ||
+        y >= maxTiles
+      ) {
+        res.status(400).json({ error: "Invalid XYZ tile coordinates" });
+        return;
+      }
 
-    res.setHeader("Content-Type", tile.contentType);
-    res.setHeader("Cache-Control", "public, max-age=300");
-    res.setHeader("X-Tile-Cache", tile.cacheHit ? "HIT" : "MISS");
-    res.setHeader("X-Render-Time-Ms", String(tile.renderMs));
-    res.send(tile.buffer);
-    recordMetric({
-      serviceId: service.id,
-      protocol: "XYZ",
-      operation: "GetTile",
-      statusCode: 200,
-      latencyMs: tile.renderMs,
-      cacheHit: tile.cacheHit,
-      responseBytes: tile.buffer.length,
-      apiKeyId,
-      clientIp: req.ip,
-    });
-  });
+      const styleOverride = parseStyleOverridesFromQuery(req);
+      const etag = buildTileEtag(service, dataset, "EPSG:3857", z, x, y, styleOverride);
+      if (service.accessMode === "public" && !apiKeyId && req.headers["if-none-match"] === etag) {
+        applyGisCacheHeaders(res, service, apiKeyId, 300, etag);
+        res.status(304).end();
+        return;
+      }
+
+      const tile = await getOrRenderTile({
+        service,
+        dataset,
+        scheme: "EPSG:3857",
+        z,
+        x,
+        y,
+        styleOverride,
+      });
+
+      res.setHeader("Content-Type", tile.contentType);
+      applyGisCacheHeaders(res, service, apiKeyId, 300, etag);
+      res.setHeader("X-Tile-Cache", tile.cacheHit ? "HIT" : "MISS");
+      res.setHeader("X-Render-Time-Ms", String(tile.renderMs));
+      res.send(tile.buffer);
+      recordMetric({
+        serviceId: service.id,
+        protocol: "XYZ",
+        operation: "GetTile",
+        statusCode: 200,
+        latencyMs: tile.renderMs,
+        cacheHit: tile.cacheHit,
+        responseBytes: tile.buffer.length,
+        apiKeyId,
+        clientIp: req.ip,
+      });
+    })
+  );
 
   // =========================================================================
   // 5. OSGeo TMS Resource XML & Tile Endpoint (Bottom-Left Y Flipped)
   // =========================================================================
-  app.get("/api/gis/tms/:serviceCode/tilemapresource.xml", async (req: Request, res: Response) => {
-    const start = Date.now();
-    const ctx = await resolveAndAuthorizeService(req, res, req.params.serviceCode, "TMS");
-    if (!ctx) return;
-    const xml = buildTmsResourceXml(ctx.service, ctx.dataset, getBaseUrl(req));
-    const buf = Buffer.from(xml, "utf-8");
-    res.setHeader("Content-Type", "application/xml; charset=utf-8");
-    res.send(buf);
-    recordMetric({
-      serviceId: ctx.service.id,
-      protocol: "TMS",
-      operation: "GetResource",
-      statusCode: 200,
-      latencyMs: Date.now() - start,
-      cacheHit: false,
-      responseBytes: buf.length,
-      apiKeyId: ctx.apiKeyId,
-      clientIp: req.ip,
-    });
-  });
+  app.get(
+    "/api/gis/tms/:serviceCode/tilemapresource.xml",
+    asyncHandler(async (req: Request, res: Response) => {
+      const start = Date.now();
+      const ctx = await resolveAndAuthorizeService(req, res, req.params.serviceCode, "TMS");
+      if (!ctx) return;
+      const xml = buildTmsResourceXml(ctx.service, ctx.dataset, getBaseUrl(req));
+      const buf = Buffer.from(xml, "utf-8");
+      res.setHeader("Content-Type", "application/xml; charset=utf-8");
+      applyGisCacheHeaders(res, ctx.service, ctx.apiKeyId, 60);
+      res.send(buf);
+      recordMetric({
+        serviceId: ctx.service.id,
+        protocol: "TMS",
+        operation: "GetResource",
+        statusCode: 200,
+        latencyMs: Date.now() - start,
+        cacheHit: false,
+        responseBytes: buf.length,
+        apiKeyId: ctx.apiKeyId,
+        clientIp: req.ip,
+      });
+    })
+  );
 
-  app.get("/api/gis/tms/:serviceCode/:z/:x/:y.:ext", async (req: Request, res: Response) => {
-    const { serviceCode, z: zStr, x: xStr, y: tmsYStr } = req.params;
-    const ctx = await resolveAndAuthorizeService(req, res, serviceCode, "TMS");
-    if (!ctx) return;
-    const { service, dataset, apiKeyId } = ctx;
+  app.get(
+    "/api/gis/tms/:serviceCode/:z/:x/:y.:ext",
+    asyncHandler(async (req: Request, res: Response) => {
+      const { serviceCode, z: zStr, x: xStr, y: tmsYStr, ext } = req.params;
+      const ctx = await resolveAndAuthorizeService(req, res, serviceCode, "TMS");
+      if (!ctx) return;
+      const { service, dataset, apiKeyId } = ctx;
 
-    const z = Number(zStr);
-    const x = Number(xStr);
-    const tmsY = Number(tmsYStr);
-    const maxTiles = Math.pow(2, z);
-    if (
-      !Number.isInteger(z) ||
-      !Number.isInteger(x) ||
-      !Number.isInteger(tmsY) ||
-      z < 0 ||
-      z > 18 ||
-      x < 0 ||
-      tmsY < 0 ||
-      x >= maxTiles ||
-      tmsY >= maxTiles
-    ) {
-      res.status(400).json({ error: "Invalid TMS tile coordinates" });
-      return;
-    }
+      if (ext.toLowerCase() !== "png") {
+        res.status(400).json({ error: `Unsupported tile extension '.${ext}'. Only '.png' is supported.` });
+        return;
+      }
 
-    const xyzY = tmsYToXyzY(z, tmsY);
-    const tile = await getOrRenderTile({
-      service,
-      dataset,
-      scheme: "EPSG:3857",
-      z,
-      x,
-      y: xyzY,
-      styleOverride: parseStyleOverridesFromQuery(req),
-    });
+      const z = Number(zStr);
+      const x = Number(xStr);
+      const tmsY = Number(tmsYStr);
+      const maxTiles = Math.pow(2, z);
+      if (
+        !Number.isInteger(z) ||
+        !Number.isInteger(x) ||
+        !Number.isInteger(tmsY) ||
+        z < 0 ||
+        z > 18 ||
+        x < 0 ||
+        tmsY < 0 ||
+        x >= maxTiles ||
+        tmsY >= maxTiles
+      ) {
+        res.status(400).json({ error: "Invalid TMS tile coordinates" });
+        return;
+      }
 
-    res.setHeader("Content-Type", tile.contentType);
-    res.setHeader("Cache-Control", "public, max-age=300");
-    res.setHeader("X-Tile-Cache", tile.cacheHit ? "HIT" : "MISS");
-    res.setHeader("X-Render-Time-Ms", String(tile.renderMs));
-    res.send(tile.buffer);
-    recordMetric({
-      serviceId: service.id,
-      protocol: "TMS",
-      operation: "GetTile",
-      statusCode: 200,
-      latencyMs: tile.renderMs,
-      cacheHit: tile.cacheHit,
-      responseBytes: tile.buffer.length,
-      apiKeyId,
-      clientIp: req.ip,
-    });
-  });
+      const xyzY = tmsYToXyzY(z, tmsY);
+      const styleOverride = parseStyleOverridesFromQuery(req);
+      const etag = buildTileEtag(service, dataset, "EPSG:3857", z, x, xyzY, styleOverride);
+      if (service.accessMode === "public" && !apiKeyId && req.headers["if-none-match"] === etag) {
+        applyGisCacheHeaders(res, service, apiKeyId, 300, etag);
+        res.status(304).end();
+        return;
+      }
+
+      const tile = await getOrRenderTile({
+        service,
+        dataset,
+        scheme: "EPSG:3857",
+        z,
+        x,
+        y: xyzY,
+        styleOverride,
+      });
+
+      res.setHeader("Content-Type", tile.contentType);
+      applyGisCacheHeaders(res, service, apiKeyId, 300, etag);
+      res.setHeader("X-Tile-Cache", tile.cacheHit ? "HIT" : "MISS");
+      res.setHeader("X-Render-Time-Ms", String(tile.renderMs));
+      res.send(tile.buffer);
+      recordMetric({
+        serviceId: service.id,
+        protocol: "TMS",
+        operation: "GetTile",
+        statusCode: 200,
+        latencyMs: tile.renderMs,
+        cacheHit: tile.cacheHit,
+        responseBytes: tile.buffer.length,
+        apiKeyId,
+        clientIp: req.ip,
+      });
+    })
+  );
 
   // =========================================================================
   // 6. TileJSON 3.0.0 Endpoint
   // =========================================================================
-  app.get("/api/gis/tilejson/:serviceCode.json", async (req: Request, res: Response) => {
-    const start = Date.now();
-    const ctx = await resolveAndAuthorizeService(req, res, req.params.serviceCode, "TileJSON");
-    if (!ctx) return;
-    const reqApiKey =
-      (req.query.api_key as string | undefined) ||
-      (req.query.apikey as string | undefined) ||
-      (req.headers["x-api-key"] as string | undefined);
-    const doc = buildTileJson(ctx.service, ctx.dataset, getBaseUrl(req), reqApiKey);
-    const buf = Buffer.from(JSON.stringify(doc, null, 2), "utf-8");
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.send(buf);
-    recordMetric({
-      serviceId: ctx.service.id,
-      protocol: "TileJSON",
-      operation: "GetMetadata",
-      statusCode: 200,
-      latencyMs: Date.now() - start,
-      cacheHit: false,
-      responseBytes: buf.length,
-      apiKeyId: ctx.apiKeyId,
-      clientIp: req.ip,
-    });
-  });
+  app.get(
+    "/api/gis/tilejson/:serviceCode.json",
+    asyncHandler(async (req: Request, res: Response) => {
+      const start = Date.now();
+      const ctx = await resolveAndAuthorizeService(req, res, req.params.serviceCode, "TileJSON");
+      if (!ctx) return;
+      const doc = buildTileJson(ctx.service, ctx.dataset, getBaseUrl(req), ctx.rawApiKey);
+      const buf = Buffer.from(JSON.stringify(doc, null, 2), "utf-8");
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      applyGisCacheHeaders(res, ctx.service, ctx.apiKeyId, 60);
+      res.send(buf);
+      recordMetric({
+        serviceId: ctx.service.id,
+        protocol: "TileJSON",
+        operation: "GetMetadata",
+        statusCode: 200,
+        latencyMs: Date.now() - start,
+        cacheHit: false,
+        responseBytes: buf.length,
+        apiKeyId: ctx.apiKeyId,
+        clientIp: req.ip,
+      });
+    })
+  );
 
   // =========================================================================
   // 7. OGC WFS 2.0.0 & Direct GeoJSON Vector Service
@@ -978,6 +1284,7 @@ export function registerGisRoutes(app: Express) {
       const xml = buildWfsCapabilitiesXml(service, dataset, getBaseUrl(req));
       const buf = Buffer.from(xml, "utf-8");
       res.setHeader("Content-Type", "application/xml; charset=utf-8");
+      applyGisCacheHeaders(res, service, apiKeyId, 60);
       res.send(buf);
       recordMetric({
         serviceId: service.id,
@@ -1006,46 +1313,78 @@ export function registerGisRoutes(app: Express) {
 </xsd:schema>`;
       const buf = Buffer.from(xsd, "utf-8");
       res.setHeader("Content-Type", "application/xml; charset=utf-8");
+      applyGisCacheHeaders(res, service, apiKeyId, 60);
       res.send(buf);
+      return;
+    }
+
+    if (reqType !== "getfeature") {
+      sendOwsException(res, "OperationNotSupported", `Unsupported WFS REQUEST '${reqType}'`, "request");
       return;
     }
 
     const bboxStr = getQueryParam(req, "bbox");
     const typeNames = getQueryParam(req, "typenames", "typename", "layers");
-    const limit = Math.max(
-      1,
-      Math.min(2000, Number(getQueryParam(req, "count", "maxfeatures", "limit") ?? 500))
-    );
+    const resultType = (getQueryParam(req, "resulttype") ?? "results").toLowerCase();
+    const rawLimit = Number(getQueryParam(req, "count", "maxfeatures", "limit") ?? 500);
+    const rawStartIndex = Number(getQueryParam(req, "startindex", "offset") ?? 0);
 
-    const allFeatures = await loadDatasetFeatures(dataset.id);
-    let filtered = allFeatures;
-
-    if (typeNames) {
-      const wanted = new Set(
-        typeNames
-          .split(",")
-          .map(s => s.trim().split(":").pop()?.toUpperCase())
-          .filter(Boolean)
-      );
-      if (wanted.size > 0 && !wanted.has(service.serviceCode.toUpperCase())) {
-        filtered = filtered.filter(f => wanted.has(f.layerCode.toUpperCase()));
-      }
+    if (!Number.isFinite(rawLimit) || rawLimit < 1) {
+      sendOwsException(res, "InvalidParameterValue", "COUNT/MAXFEATURES must be >= 1", "count");
+      return;
+    }
+    if (!Number.isFinite(rawStartIndex) || rawStartIndex < 0) {
+      sendOwsException(res, "InvalidParameterValue", "STARTINDEX must be >= 0", "startIndex");
+      return;
     }
 
+    const limit = Math.max(1, Math.min(2000, Math.round(rawLimit)));
+    const startIndex = Math.max(0, Math.round(rawStartIndex));
+
+    let parsedBbox: BBox | null = null;
     if (bboxStr) {
-      const parsedBbox = parseWmsBboxTo4326(bboxStr, "EPSG:4326", "1.1.1");
-      if (parsedBbox) {
-        filtered = filtered.filter(f =>
-          bboxesIntersect([f.minLon, f.minLat, f.maxLon, f.maxLat], parsedBbox)
-        );
+      const parts = bboxStr.split(",").map(s => s.trim());
+      const bboxCrs = parts.length === 5 ? parts[4] : "EPSG:4326";
+      parsedBbox = parseWmsBboxTo4326(parts.slice(0, 4).join(","), bboxCrs, "1.1.1");
+      if (!parsedBbox) {
+        sendOwsException(res, "InvalidParameterValue", "Invalid WFS BBOX parameter", "bbox");
+        return;
       }
     }
 
-    const sliced = filtered.slice(0, limit);
+    let wantedLayers: string[] | undefined;
+    if (typeNames) {
+      const wanted = typeNames
+        .split(",")
+        .map(s => s.trim().split(":").pop()?.toUpperCase())
+        .filter((s): s is string => Boolean(s));
+      if (wanted.length > 0 && !wanted.includes(service.serviceCode.toUpperCase())) {
+        wantedLayers = wanted;
+      }
+    }
+
+    let filtered =
+      dataset.featureCount > 2500 && parsedBbox
+        ? await queryDatasetFeaturesInBbox(dataset.id, parsedBbox, wantedLayers)
+        : await loadDatasetFeatures(dataset.id);
+
+    if (wantedLayers && !(dataset.featureCount > 2500 && parsedBbox)) {
+      const wantedSet = new Set(wantedLayers);
+      filtered = filtered.filter(f => wantedSet.has(f.layerCode.toUpperCase()));
+    }
+    if (parsedBbox && !(dataset.featureCount > 2500)) {
+      const b = parsedBbox;
+      filtered = filtered.filter(f =>
+        bboxesIntersect([f.minLon, f.minLat, f.maxLon, f.maxLat], b)
+      );
+    }
+
+    const sliced = resultType === "hits" ? [] : filtered.slice(startIndex, startIndex + limit);
     const fc = {
       type: "FeatureCollection",
       numberMatched: filtered.length,
       numberReturned: sliced.length,
+      startIndex,
       crs: { type: "name", properties: { name: "urn:ogc:def:crs:EPSG::4326" } },
       features: sliced.map(f => ({
         type: "Feature",
@@ -1061,6 +1400,7 @@ export function registerGisRoutes(app: Express) {
 
     const buf = Buffer.from(JSON.stringify(fc), "utf-8");
     res.setHeader("Content-Type", "application/geo+json; charset=utf-8");
+    applyGisCacheHeaders(res, service, apiKeyId, 60);
     res.setHeader("X-Render-Time-Ms", String(Date.now() - start));
     res.send(buf);
     recordMetric({
@@ -1076,165 +1416,229 @@ export function registerGisRoutes(app: Express) {
     });
   };
 
-  app.get("/api/gis/wfs/:serviceCode", (req, res) => void handleVectorRequest(req, res, false));
-  app.get("/api/gis/geojson/:serviceCode", (req, res) => void handleVectorRequest(req, res, true));
+  app.get("/api/gis/wfs/:serviceCode", asyncHandler((req, res) => handleVectorRequest(req, res, false)));
+  app.get("/api/gis/geojson/:serviceCode", asyncHandler((req, res) => handleVectorRequest(req, res, true)));
 
   // =========================================================================
   // 8. Multipart Nautical Chart Dataset File Upload & Auto-Parser Endpoint
   // =========================================================================
-  app.post("/api/datasets/upload", upload.single("file"), async (req: Request, res: Response) => {
-    try {
-      const file = req.file;
-      if (!file) {
-        res.status(400).json({
-          error: "请上传海图数据文件 (.000, .s101, .h5, .gml, .zip S-100交换集, .tif, .mbtiles, .geojson)",
-        });
-        return;
-      }
-
-      const filename = Buffer.from(file.originalname, "latin1").toString("utf8");
-      const ext = path.extname(filename).toLowerCase();
-      let parsed: ParsedDatasetResult;
-
-      if (ext === ".geojson" || ext === ".json") {
-        parsed = parseGeoJsonBuffer(file.buffer, filename);
-      } else if (ext === ".h5" || ext === ".hdf5") {
-        parsed = await parseS100Hdf5Buffer(file.buffer, filename);
-      } else if (ext === ".gml" || ext === ".xml") {
-        parsed = parseS100GmlBuffer(file.buffer, filename);
-      } else if (ext === ".zip") {
-        parsed = await parseS100ExchangeSetZip(file.buffer, filename);
-      } else if (ext === ".s101") {
-        parsed = parseS101Buffer(file.buffer, filename);
-      } else if (ext === ".000" || ext === ".s57" || ext === ".enc") {
-        parsed = isS101Iso8211Buffer(file.buffer, filename)
-          ? parseS101Buffer(file.buffer, filename)
-          : parseS57Buffer(file.buffer, filename);
-      } else if (ext === ".tif" || ext === ".tiff") {
-        parsed = parseGeoTiffBuffer(file.buffer, filename);
-      } else if (ext === ".mbtiles") {
-        parsed = await parseMbtilesBuffer(file.buffer, filename);
-      } else {
-        res.status(400).json({
-          error: `不支持的文件格式 '${ext}'。支持格式：IHO S-100 交换集 (.zip)、S-101 (.000/.s101)、S-102/S-104/S-111 HDF5 (.h5)、S-122/S-124 GML (.gml/.xml)、S-57 (.000)、GeoTIFF (.tif)、MBTiles (.mbtiles)、GeoJSON (.geojson)`,
-        });
-        return;
-      }
-
-      // Allow user overrides from multipart form fields
-      const customCode = typeof req.body.code === "string" && req.body.code.trim() ? req.body.code.trim().toUpperCase() : parsed.code;
-      const customName = typeof req.body.name === "string" && req.body.name.trim() ? req.body.name.trim() : parsed.name;
-      const customDesc = typeof req.body.description === "string" && req.body.description.trim() ? req.body.description.trim() : parsed.description;
-      const customAgency = typeof req.body.agency === "string" && req.body.agency.trim() ? req.body.agency.trim() : parsed.agency;
-
-      // Save raw file to Manus private storage when configured
-      let storageKey: string | null = null;
-      try {
-        const safeAscii = `charts/${customCode.replace(/[^A-Za-z0-9_-]/g, "")}${ext}`;
-        const stored = await storagePutPrivate(safeAscii, file.buffer, file.mimetype || "application/octet-stream");
-        storageKey = stored.key;
-      } catch {
-        // Storage optional in local offline mode
-      }
-
-      // Also keep MBTiles locally for fast direct tile reading
+  app.post(
+    "/api/datasets/upload",
+    requireAdminForUpload,
+    upload.single("file"),
+    asyncHandler(async (req: Request, res: Response) => {
+      const adminUser = (req as AuthedUploadRequest).adminUser!;
       let localFilePath: string | null = null;
-      if (parsed.format === "MBTiles") {
-        fs.mkdirSync(LOCAL_UPLOAD_DIR, { recursive: true });
-        localFilePath = path.join(LOCAL_UPLOAD_DIR, `${customCode}_${Date.now()}.mbtiles`);
-        fs.writeFileSync(localFilePath, file.buffer);
-      }
+      let createdDatasetId: number | null = null;
 
-      const db = await getDb();
-      if (!db) {
-        res.status(503).json({ error: "Database unavailable" });
-        return;
-      }
-
-      // Ensure unique code
-      let finalCode = customCode;
-      const existing = await db
-        .select()
-        .from(chartDatasets)
-        .where(eq(chartDatasets.code, finalCode))
-        .limit(1);
-      if (existing.length > 0) {
-        finalCode = `${customCode}_${Date.now().toString().slice(-4)}`;
-      }
-
-      const [insertRes] = await db.insert(chartDatasets).values({
-        code: finalCode,
-        name: customName,
-        description: customDesc,
-        format: parsed.format,
-        scaleBand: parsed.scaleBand,
-        compilationScale: parsed.compilationScale,
-        crs: parsed.crs,
-        bboxMinLon: parsed.bbox[0],
-        bboxMinLat: parsed.bbox[1],
-        bboxMaxLon: parsed.bbox[2],
-        bboxMaxLat: parsed.bbox[3],
-        minZoom: parsed.minZoom,
-        maxZoom: parsed.maxZoom,
-        version: parsed.version,
-        edition: parsed.edition,
-        updateNumber: parsed.updateNumber,
-        fileSizeBytes: file.size,
-        featureCount: parsed.features.length,
-        layerSummary: parsed.layerSummary,
-        s100Meta: parsed.s100Meta ?? null,
-        storageKey,
-        localFilePath,
-        status: "ready",
-        agency: customAgency,
-      });
-
-      const datasetId = Number(insertRes.insertId);
-      if (parsed.features.length > 0) {
-        // Insert in chunks of 100
-        for (let i = 0; i < parsed.features.length; i += 100) {
-          const chunk = parsed.features.slice(i, i + 100);
-          await db.insert(chartFeatures).values(
-            chunk.map(ft => ({
-              datasetId,
-              layerCode: ft.layerCode,
-              featureUid: ft.featureUid,
-              name: ft.name,
-              geometryType: ft.geometryType,
-              geometry: ft.geometry,
-              properties: ft.properties,
-              minLon: ft.minLon,
-              minLat: ft.minLat,
-              maxLon: ft.maxLon,
-              maxLat: ft.maxLat,
-            }))
-          );
+      try {
+        const file = req.file;
+        if (!file) {
+          res.status(400).json({
+            error: "请上传海图数据文件 (.000, .s101, .h5, .gml, .zip S-100交换集, .tif, .mbtiles, .geojson)",
+          });
+          return;
         }
+
+        const filename = Buffer.from(file.originalname, "latin1").toString("utf8");
+        const ext = path.extname(filename).toLowerCase();
+        let parsed: ParsedDatasetResult;
+
+        if (ext === ".geojson" || ext === ".json") {
+          parsed = parseGeoJsonBuffer(file.buffer, filename);
+        } else if (ext === ".h5" || ext === ".hdf5") {
+          parsed = await parseS100Hdf5Buffer(file.buffer, filename);
+        } else if (ext === ".gml" || ext === ".xml") {
+          parsed = parseS100GmlBuffer(file.buffer, filename);
+        } else if (ext === ".zip") {
+          parsed = await parseS100ExchangeSetZip(file.buffer, filename);
+        } else if (ext === ".s101") {
+          parsed = parseS101Buffer(file.buffer, filename);
+        } else if (ext === ".000" || ext === ".s57" || ext === ".enc") {
+          parsed = isS101Iso8211Buffer(file.buffer, filename)
+            ? parseS101Buffer(file.buffer, filename)
+            : parseS57Buffer(file.buffer, filename);
+        } else if (ext === ".tif" || ext === ".tiff") {
+          parsed = parseGeoTiffBuffer(file.buffer, filename);
+        } else if (ext === ".mbtiles") {
+          parsed = await parseMbtilesBuffer(file.buffer, filename);
+        } else {
+          res.status(400).json({
+            error: `不支持的文件格式 '${ext}'。支持格式：IHO S-100 交换集 (.zip)、S-101 (.000/.s101)、S-102/S-104/S-111 HDF5 (.h5)、S-122/S-124 GML (.gml/.xml)、S-57 (.000)、GeoTIFF (.tif)、MBTiles (.mbtiles)、GeoJSON (.geojson)`,
+          });
+          return;
+        }
+
+        // Strict validation on user-provided code override (prevents path traversal & invalid IDs)
+        let customCode = parsed.code;
+        if (typeof req.body.code === "string" && req.body.code.trim()) {
+          const rawOverride = req.body.code.trim().toUpperCase();
+          if (!/^[A-Z0-9][A-Z0-9_-]{1,31}$/.test(rawOverride)) {
+            res.status(400).json({
+              error: "图幅编码仅允许 2–32 位大写字母、数字、下划线或连字符，且须以字母或数字开头",
+            });
+            return;
+          }
+          customCode = rawOverride;
+        }
+
+        const customName =
+          typeof req.body.name === "string" && req.body.name.trim()
+            ? req.body.name.trim().slice(0, 255)
+            : parsed.name;
+        const customDesc =
+          typeof req.body.description === "string" && req.body.description.trim()
+            ? req.body.description.trim().slice(0, 2000)
+            : parsed.description;
+        const customAgency =
+          typeof req.body.agency === "string" && req.body.agency.trim()
+            ? req.body.agency.trim().slice(0, 128)
+            : parsed.agency;
+
+        const db = await getDb();
+        if (!db) {
+          res.status(503).json({ error: "Database unavailable" });
+          return;
+        }
+
+        // Save raw file to Manus private storage when configured
+        let storageKey: string | null = null;
+        try {
+          const safeAscii = `charts/${customCode.replace(/[^A-Za-z0-9_-]/g, "")}_${crypto.randomUUID().slice(0, 8)}${ext}`;
+          const stored = await storagePutPrivate(
+            safeAscii,
+            file.buffer,
+            file.mimetype || "application/octet-stream"
+          );
+          storageKey = stored.key;
+        } catch {
+          // Storage optional in local offline mode
+        }
+
+        // Keep MBTiles locally using UUID filename strictly contained inside LOCAL_UPLOAD_DIR
+        if (parsed.format === "MBTiles") {
+          fs.mkdirSync(LOCAL_UPLOAD_DIR, { recursive: true });
+          const safeFile = `${crypto.randomUUID()}.mbtiles`;
+          const candidate = path.resolve(LOCAL_UPLOAD_DIR, safeFile);
+          if (!candidate.startsWith(path.resolve(LOCAL_UPLOAD_DIR) + path.sep)) {
+            throw new Error("Invalid local storage path");
+          }
+          fs.writeFileSync(candidate, file.buffer);
+          localFilePath = candidate;
+        }
+
+        let finalCode = customCode;
+        const existing = await db
+          .select({ id: chartDatasets.id })
+          .from(chartDatasets)
+          .where(eq(chartDatasets.code, finalCode))
+          .limit(1);
+        if (existing.length > 0) {
+          finalCode = `${customCode.slice(0, 24)}_${Date.now().toString().slice(-4)}`;
+        }
+
+        // Insert dataset as 'processing' first so partial imports are never served prematurely
+        const [insertRes] = await db.insert(chartDatasets).values({
+          code: finalCode,
+          name: customName,
+          description: customDesc,
+          format: parsed.format,
+          scaleBand: parsed.scaleBand,
+          compilationScale: parsed.compilationScale,
+          crs: parsed.crs,
+          bboxMinLon: parsed.bbox[0],
+          bboxMinLat: parsed.bbox[1],
+          bboxMaxLon: parsed.bbox[2],
+          bboxMaxLat: parsed.bbox[3],
+          minZoom: parsed.minZoom,
+          maxZoom: parsed.maxZoom,
+          version: parsed.version,
+          edition: parsed.edition,
+          updateNumber: parsed.updateNumber,
+          fileSizeBytes: file.size,
+          featureCount: parsed.features.length,
+          layerSummary: parsed.layerSummary,
+          s100Meta: parsed.s100Meta ?? null,
+          storageKey,
+          localFilePath,
+          status: "processing",
+          agency: customAgency,
+          createdBy: adminUser.id,
+        });
+
+        createdDatasetId = Number(insertRes.insertId);
+        if (parsed.features.length > 0) {
+          for (let i = 0; i < parsed.features.length; i += 100) {
+            const chunk = parsed.features.slice(i, i + 100);
+            await db.insert(chartFeatures).values(
+              chunk.map(ft => ({
+                datasetId: createdDatasetId!,
+                layerCode: ft.layerCode,
+                featureUid: ft.featureUid,
+                name: ft.name,
+                geometryType: ft.geometryType,
+                geometry: ft.geometry,
+                properties: ft.properties,
+                minLon: ft.minLon,
+                minLat: ft.minLat,
+                maxLon: ft.maxLon,
+                maxLat: ft.maxLat,
+              }))
+            );
+          }
+        }
+
+        await db
+          .update(chartDatasets)
+          .set({ status: "ready" })
+          .where(eq(chartDatasets.id, createdDatasetId));
+
+        invalidateFeatureCache(createdDatasetId);
+
+        await db.insert(auditLogs).values({
+          actor: formatAdminActor(adminUser),
+          action: "DATASET_UPLOAD",
+          targetType: "dataset",
+          targetName: `${finalCode} · ${customName}`,
+          details: `上传解析 ${parsed.format} 文件 (${filename})，包含 ${parsed.features.length} 个要素。${parsed.parsedNotes.join("；")}`,
+        });
+
+        const [created] = await db
+          .select()
+          .from(chartDatasets)
+          .where(eq(chartDatasets.id, createdDatasetId))
+          .limit(1);
+
+        // Strip internal storage paths before returning to client
+        const { localFilePath: _lp, storageKey: _sk, ...safeDataset } = created;
+        res.status(201).json({
+          dataset: safeDataset,
+          parsedNotes: parsed.parsedNotes,
+        });
+      } catch (err) {
+        // Roll back partial dataset/features & local file on failure
+        if (createdDatasetId !== null) {
+          try {
+            const db = await getDb();
+            if (db) {
+              await db.delete(chartFeatures).where(eq(chartFeatures.datasetId, createdDatasetId));
+              await db.delete(chartDatasets).where(eq(chartDatasets.id, createdDatasetId));
+            }
+          } catch {
+            // ignore rollback error
+          }
+        }
+        if (localFilePath && fs.existsSync(localFilePath)) {
+          try {
+            fs.unlinkSync(localFilePath);
+          } catch {
+            // ignore cleanup error
+          }
+        }
+        res.status(400).json({
+          error: err instanceof Error ? err.message : "海图文件解析失败",
+        });
       }
-      invalidateFeatureCache(datasetId);
-
-      await db.insert(auditLogs).values({
-        actor: "海图数据管理员",
-        action: "DATASET_UPLOAD",
-        targetType: "dataset",
-        targetName: `${finalCode} · ${customName}`,
-        details: `上传解析 ${parsed.format} 文件 (${filename})，包含 ${parsed.features.length} 个要素。${parsed.parsedNotes.join("；")}`,
-      });
-
-      const [created] = await db
-        .select()
-        .from(chartDatasets)
-        .where(eq(chartDatasets.id, datasetId))
-        .limit(1);
-
-      res.status(201).json({
-        dataset: created,
-        parsedNotes: parsed.parsedNotes,
-      });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : "海图文件解析失败",
-      });
-    }
-  });
+    })
+  );
 }

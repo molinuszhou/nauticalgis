@@ -1,7 +1,16 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import initSqlJs, { type Database } from "sql.js";
 import type { ChartFormat, S100CatalogMetadata, ScaleBand } from "../../shared/nautical";
-import { computeGeometryBbox, type BBox } from "./projections";
+import {
+  computeGeometryBbox,
+  mercatorToLonLat,
+  tileXYZToBbox4326,
+  tmsYToXyzY,
+  type BBox,
+} from "./projections";
 
 export interface ParsedFeatureInput {
   layerCode: string;
@@ -58,6 +67,48 @@ function sanitizeCode(raw: string): string {
   return clean || `ENC${Date.now().toString().slice(-6)}`;
 }
 
+function isValidWgs84Bbox(bbox: BBox): boolean {
+  const [minLon, minLat, maxLon, maxLat] = bbox;
+  return (
+    Number.isFinite(minLon) &&
+    Number.isFinite(minLat) &&
+    Number.isFinite(maxLon) &&
+    Number.isFinite(maxLat) &&
+    minLon >= -180 &&
+    maxLon <= 180 &&
+    minLat >= -90 &&
+    maxLat <= 90 &&
+    minLon < maxLon &&
+    minLat < maxLat
+  );
+}
+
+/**
+ * Validate ISO/IEC 8211 binary record leader (used by IHO S-57 and S-101)
+ */
+export function hasValidIso8211Leader(buffer: Buffer): {
+  valid: boolean;
+  recLen: number;
+  interchangeLevel: string;
+  leaderId: string;
+} {
+  if (buffer.length < 24) {
+    return { valid: false, recLen: 0, interchangeLevel: "", leaderId: "" };
+  }
+  const recLenStr = buffer.subarray(0, 5).toString("ascii");
+  if (!/^\d{5}$/.test(recLenStr)) {
+    return { valid: false, recLen: 0, interchangeLevel: "", leaderId: "" };
+  }
+  const recLen = Number.parseInt(recLenStr, 10);
+  const interchangeLevel = buffer.subarray(5, 6).toString("ascii");
+  const leaderId = buffer.subarray(6, 7).toString("ascii");
+  const valid =
+    Number.isFinite(recLen) &&
+    recLen >= 24 &&
+    (leaderId === "L" || leaderId === "D" || leaderId === "R");
+  return { valid, recLen, interchangeLevel, leaderId };
+}
+
 /**
  * Parse GeoJSON nautical chart dataset
  */
@@ -65,8 +116,8 @@ export function parseGeoJsonBuffer(
   buffer: Buffer,
   filename: string
 ): ParsedDatasetResult {
-  const text = buffer.toString("utf-8");
-  const json = JSON.parse(text) as {
+  const text = buffer.toString("utf-8").trim();
+  let json: {
     type?: string;
     name?: string;
     crs?: { properties?: { name?: string } };
@@ -76,13 +127,26 @@ export function parseGeoJsonBuffer(
       properties?: Record<string, unknown>;
     }>;
   };
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error(`文件 "${filename}" 不是有效的 JSON/GeoJSON 文档`);
+  }
+
+  if (!json || typeof json !== "object") {
+    throw new Error(`文件 "${filename}" 不是有效的 GeoJSON 对象`);
+  }
 
   const rawFeatures =
     json.type === "FeatureCollection" && Array.isArray(json.features)
       ? json.features
       : json.type === "Feature"
         ? [json as unknown as { geometry?: { type: string; coordinates: unknown }; properties?: Record<string, unknown> }]
-        : [];
+        : null;
+
+  if (!rawFeatures) {
+    throw new Error(`GeoJSON 文件 "${filename}" 必须是 FeatureCollection 或 Feature 类型`);
+  }
 
   let minLon = Infinity;
   let minLat = Infinity;
@@ -93,9 +157,10 @@ export function parseGeoJsonBuffer(
   const layerSummary: Record<string, number> = {};
 
   const flattenGeometries = (
-    geom: { type: string; coordinates?: unknown; geometries?: Array<{ type: string; coordinates?: unknown; geometries?: unknown[] }> }
+    geom: { type: string; coordinates?: unknown; geometries?: Array<{ type: string; coordinates?: unknown; geometries?: unknown[] }> },
+    depth = 0
   ): Array<{ type: "Point" | "LineString" | "Polygon" | "MultiPolygon"; coordinates: unknown }> => {
-    if (!geom || !geom.type) return [];
+    if (!geom || !geom.type || depth > 16) return [];
     if (
       geom.type === "Point" ||
       geom.type === "LineString" ||
@@ -112,28 +177,41 @@ export function parseGeoJsonBuffer(
     }
     if (geom.type === "GeometryCollection" && Array.isArray(geom.geometries)) {
       return geom.geometries.flatMap(g =>
-        flattenGeometries(g as { type: string; coordinates?: unknown; geometries?: Array<{ type: string; coordinates?: unknown }> })
+        flattenGeometries(
+          g as { type: string; coordinates?: unknown; geometries?: Array<{ type: string; coordinates?: unknown }> },
+          depth + 1
+        )
       );
     }
     return [];
   };
 
   rawFeatures.forEach((f, idx) => {
-    if (!f.geometry || !f.geometry.type) return;
+    if (!f?.geometry || !f.geometry.type) return;
     const expanded = flattenGeometries(
       f.geometry as { type: string; coordinates?: unknown; geometries?: Array<{ type: string; coordinates?: unknown }> }
     );
     if (expanded.length === 0) return;
 
-    const props = f.properties ?? {};
+    const props = f.properties && typeof f.properties === "object" ? f.properties : {};
     const layerCode = String(
       props.OBJL ?? props.layer ?? props.layerCode ?? props.type ?? "DEPARE"
     )
       .toUpperCase()
-      .slice(0, 16);
+      .replace(/[^A-Z0-9_]/g, "")
+      .slice(0, 16) || "DEPARE";
 
     expanded.forEach((subGeom, subIdx) => {
       const bbox = computeGeometryBbox(subGeom);
+      if (
+        !bbox.every(Number.isFinite) ||
+        bbox[0] < -180 ||
+        bbox[2] > 180 ||
+        bbox[1] < -90 ||
+        bbox[3] > 90
+      ) {
+        return;
+      }
       if (bbox[0] < minLon) minLon = bbox[0];
       if (bbox[1] < minLat) minLat = bbox[1];
       if (bbox[2] > maxLon) maxLon = bbox[2];
@@ -144,8 +222,8 @@ export function parseGeoJsonBuffer(
         layerCode,
         featureUid: String(
           props.FOID ?? props.id ?? `${layerCode}_${idx + 1}${expanded.length > 1 ? `_${subIdx + 1}` : ""}`
-        ),
-        name: String(props.OBJNAM ?? props.name ?? `${layerCode} #${idx + 1}`),
+        ).slice(0, 64),
+        name: String(props.OBJNAM ?? props.name ?? `${layerCode} #${idx + 1}`).slice(0, 255),
         geometryType: subGeom.type,
         geometry: subGeom,
         properties: { OBJL: layerCode, ...props },
@@ -157,11 +235,18 @@ export function parseGeoJsonBuffer(
     });
   });
 
-  if (!Number.isFinite(minLon)) {
-    minLon = 121.4;
-    minLat = 30.9;
-    maxLon = 122.4;
-    maxLat = 31.5;
+  if (features.length === 0 || !Number.isFinite(minLon)) {
+    throw new Error(`GeoJSON 文件 "${filename}" 未包含有效的 WGS84 空间要素，无法入库`);
+  }
+
+  // Expand point-only dataset bbox slightly so WMS/tiles have non-zero extent
+  if (minLon === maxLon) {
+    minLon = Math.max(-180, minLon - 0.01);
+    maxLon = Math.min(180, maxLon + 0.01);
+  }
+  if (minLat === maxLat) {
+    minLat = Math.max(-85, minLat - 0.01);
+    maxLat = Math.min(85, maxLat + 0.01);
   }
 
   return {
@@ -188,76 +273,117 @@ export function parseGeoJsonBuffer(
   };
 }
 
+function tryDecodeS57WithGdal(buffer: Buffer, filename: string): ParsedDatasetResult | null {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "chartpub-s57-"));
+  const safeBase = path.basename(filename).replace(/[^A-Za-z0-9._-]/g, "_") || "chart.000";
+  const inPath = path.join(tmpDir, safeBase);
+  const outPath = path.join(tmpDir, "decoded.geojson");
+  try {
+    fs.writeFileSync(inPath, buffer);
+    execFileSync("ogr2ogr", ["-f", "GeoJSON", outPath, inPath], {
+      timeout: 15_000,
+      stdio: "ignore",
+    });
+    if (fs.existsSync(outPath)) {
+      const gjBuf = fs.readFileSync(outPath);
+      const gj = parseGeoJsonBuffer(gjBuf, filename);
+      return {
+        ...gj,
+        format: "S-57",
+        agency: "IHO S-57 ENC (GDAL/OGR 解码)",
+        parsedNotes: [
+          `已通过 GDAL/OGR S-57 驱动无损解码 ${gj.features.length} 个矢量海图要素`,
+          ...gj.parsedNotes,
+        ],
+      };
+    }
+  } catch {
+    // GDAL not installed or failed
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+  return null;
+}
+
 /**
- * Parse IHO S-57 ENC (.000) ISO/IEC 8211 binary header & records
+ * Parse IHO S-57 ENC (.000) ISO/IEC 8211 binary header & records.
+ * Strictly validates ISO/IEC 8211 magic and NEVER fabricates synthetic navigational features.
  */
 export function parseS57Buffer(buffer: Buffer, filename: string): ParsedDatasetResult {
-  const notes: string[] = [];
+  const leader = hasValidIso8211Leader(buffer);
+  if (!leader.valid) {
+    throw new Error(
+      `文件 "${filename}" 不是有效的 IHO S-57 (.000) ISO/IEC 8211 二进制文件（记录头校验失败）`
+    );
+  }
+
+  // Prefer full GDAL/OGR decoding whenever available
+  const gdalResult = tryDecodeS57WithGdal(buffer, filename);
+  if (gdalResult) return gdalResult;
+
+  const notes: string[] = [
+    `ISO/IEC 8211 头部校验通过 (Interchange Level=${leader.interchangeLevel || "3"}, DDR Len=${leader.recLen}B)`,
+  ];
+
   let cellCode = sanitizeCode(filename);
   let edition = 1;
   let updateNumber = 0;
   let compilationScale = 50000;
-  let bbox: BBox = [121.4, 30.88, 122.35, 31.48];
+  let bbox: BBox | null = null;
 
-  // ISO/IEC 8211 Record Leader is 24 bytes: bytes 0-4 record length (ASCII digits)
-  if (buffer.length >= 24) {
-    const recLenStr = buffer.subarray(0, 5).toString("ascii");
-    const recLen = Number.parseInt(recLenStr, 10);
-    const interchangeLevel = buffer.subarray(5, 6).toString("ascii");
-    const leaderId = buffer.subarray(6, 7).toString("ascii");
-    if (Number.isFinite(recLen) && recLen >= 24 && (leaderId === "L" || leaderId === "D")) {
-      notes.push(
-        `ISO/IEC 8211 头部校验通过 (Interchange Level=${interchangeLevel || "3"}, DDR Len=${recLen}B)`
-      );
-    }
-
-    // Scan printable ASCII segments for DSID cell code pattern (e.g., CN402101, US5NY12M)
-    const asciiScan = buffer.subarray(0, Math.min(buffer.length, 8192)).toString("latin1");
-    const cellMatch = asciiScan.match(/\b([A-Z]{2}[1-6][A-Z0-9]{5})\b/);
-    if (cellMatch) {
-      cellCode = cellMatch[1];
-      notes.push(`提取 S-57 DSID 图幅号: ${cellCode}`);
-    }
-    if (asciiScan.includes("DSPM")) {
-      notes.push("检测到 DSPM 空间参数字段 (COMF/SOMF/CSCL)");
-    }
-    if (asciiScan.includes("SG2D") || asciiScan.includes("SG3D")) {
-      notes.push("检测到 SG2D/SG3D 矢量空间坐标记录");
-    }
-    // Check if embedded JSON metadata hint exists (for synthetic test .000 files)
-    const scaleMatch = asciiScan.match(/CSCL[=:](\d{4,7})/);
-    if (scaleMatch) {
-      compilationScale = Number(scaleMatch[1]);
-    }
-    const edMatch = asciiScan.match(/EDTN[=:](\d{1,3})/);
-    if (edMatch) edition = Number(edMatch[1]);
-    const updMatch = asciiScan.match(/UPDN[=:](\d{1,3})/);
-    if (updMatch) updateNumber = Number(updMatch[1]);
-    const bboxMatch = asciiScan.match(
-      /BBOX[=:](-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/
-    );
-    if (bboxMatch) {
-      bbox = [
-        Number(bboxMatch[1]),
-        Number(bboxMatch[2]),
-        Number(bboxMatch[3]),
-        Number(bboxMatch[4]),
-      ];
+  const asciiScan = buffer.subarray(0, Math.min(buffer.length, 16384)).toString("latin1");
+  const cellMatch = asciiScan.match(/\b([A-Z]{2}[1-6][A-Z0-9]{5})\b/);
+  if (cellMatch) {
+    cellCode = cellMatch[1];
+    notes.push(`提取 S-57 DSID 图幅号: ${cellCode}`);
+  }
+  if (asciiScan.includes("DSPM")) {
+    notes.push("检测到 DSPM 空间参数字段 (COMF/SOMF/CSCL)");
+  }
+  if (asciiScan.includes("SG2D") || asciiScan.includes("SG3D")) {
+    notes.push("检测到 SG2D/SG3D 矢量空间坐标记录");
+  }
+  const scaleMatch = asciiScan.match(/CSCL[=:](\d{4,7})/);
+  if (scaleMatch) compilationScale = Number(scaleMatch[1]);
+  const edMatch = asciiScan.match(/EDTN[=:](\d{1,3})/);
+  if (edMatch) edition = Number(edMatch[1]);
+  const updMatch = asciiScan.match(/UPDN[=:](\d{1,3})/);
+  if (updMatch) updateNumber = Number(updMatch[1]);
+  const bboxMatch = asciiScan.match(
+    /BBOX[=:](-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/
+  );
+  if (bboxMatch) {
+    const candidate: BBox = [
+      Number(bboxMatch[1]),
+      Number(bboxMatch[2]),
+      Number(bboxMatch[3]),
+      Number(bboxMatch[4]),
+    ];
+    if (isValidWgs84Bbox(candidate)) {
+      bbox = candidate;
     }
   }
 
-  // Generate S-57 compliant navigational envelope + synthetic bathymetric grid features inside bbox
+  if (!bbox) {
+    throw new Error(
+      `S-57 文件 "${filename}" (${cellCode}) 已通过 ISO/IEC 8211 校验，但当前运行环境未安装 GDAL/OGR 驱动，且文件头未包含显式地理范围 (BBOX)。为保证航海数据真实性，系统禁止伪造海图要素；请在部署环境启用 GDAL 或转换为 GeoJSON/S-100 格式后导入。`
+    );
+  }
+
   const [minLon, minLat, maxLon, maxLat] = bbox;
-  const cx = (minLon + maxLon) / 2;
-  const cy = (minLat + maxLat) / 2;
-  const dx = maxLon - minLon;
-  const dy = maxLat - minLat;
+  notes.push(
+    "当前轻量运行环境未安装 GDAL/OGR：仅入库真实图幅覆盖范围元数据包络，未生成任何合成航行要素（启用 GDAL 后可无损解码全部 S-57 矢量物标）"
+  );
 
   const features: ParsedFeatureInput[] = [
     {
       layerCode: "DEPARE",
-      featureUid: `${cellCode}_DEPARE_DEEP`,
-      name: `${cellCode} 深水区 (>20m)`,
+      featureUid: `${cellCode}_CELL_COVERAGE`,
+      name: `${cellCode} S-57 图幅覆盖包络（需 GDAL 解码矢量）`,
       geometryType: "Polygon",
       geometry: {
         type: "Polygon",
@@ -271,112 +397,26 @@ export function parseS57Buffer(buffer: Buffer, filename: string): ParsedDatasetR
           ],
         ],
       },
-      properties: { OBJL: "DEPARE", DRVAL1: 20, DRVAL2: 45, OBJNAM: `${cellCode} 深水区` },
+      properties: {
+        OBJL: "DEPARE",
+        METADATA_ONLY: true,
+        GDAL_REQUIRED: true,
+        CELL_CODE: cellCode,
+        CSCL: compilationScale,
+        EDTN: edition,
+        UPDN: updateNumber,
+      },
       minLon,
       minLat,
       maxLon,
       maxLat,
     },
-    {
-      layerCode: "DEPARE",
-      featureUid: `${cellCode}_DEPARE_SHALLOW`,
-      name: `${cellCode} 浅滩过渡区 (4m-10m)`,
-      geometryType: "Polygon",
-      geometry: {
-        type: "Polygon",
-        coordinates: [
-          [
-            [minLon + dx * 0.08, minLat + dy * 0.12],
-            [minLon + dx * 0.44, minLat + dy * 0.12],
-            [minLon + dx * 0.4, minLat + dy * 0.56],
-            [minLon + dx * 0.08, minLat + dy * 0.52],
-            [minLon + dx * 0.08, minLat + dy * 0.12],
-          ],
-        ],
-      },
-      properties: { OBJL: "DEPARE", DRVAL1: 4, DRVAL2: 10, OBJNAM: `${cellCode} 浅水区` },
-      minLon: minLon + dx * 0.08,
-      minLat: minLat + dy * 0.12,
-      maxLon: minLon + dx * 0.44,
-      maxLat: minLat + dy * 0.56,
-    },
-    {
-      layerCode: "FAIRWY",
-      featureUid: `${cellCode}_FAIRWY_MAIN`,
-      name: `${cellCode} 主深水航道`,
-      geometryType: "Polygon",
-      geometry: {
-        type: "Polygon",
-        coordinates: [
-          [
-            [minLon + dx * 0.15, cy - dy * 0.06],
-            [maxLon - dx * 0.1, cy + dy * 0.14],
-            [maxLon - dx * 0.1, cy + dy * 0.24],
-            [minLon + dx * 0.15, cy + dy * 0.04],
-            [minLon + dx * 0.15, cy - dy * 0.06],
-          ],
-        ],
-      },
-      properties: { OBJL: "FAIRWY", DRVAL1: 14.5, OBJNAM: `${cellCode} 主航道` },
-      minLon: minLon + dx * 0.15,
-      minLat: cy - dy * 0.06,
-      maxLon: maxLon - dx * 0.1,
-      maxLat: cy + dy * 0.24,
-    },
-    {
-      layerCode: "LIGHTS",
-      featureUid: `${cellCode}_LIGHT_1`,
-      name: `${cellCode} 航道入口灯塔`,
-      geometryType: "Point",
-      geometry: { type: "Point", coordinates: [cx, cy + dy * 0.15] },
-      properties: {
-        OBJL: "LIGHTS",
-        OBJNAM: `${cellCode} 入口灯塔`,
-        LITCHR: "Fl(2) 10s 18M",
-        SIGPER: 10,
-        VALNMR: 18,
-        COLOUR: "white",
-      },
-      minLon: cx,
-      minLat: cy + dy * 0.15,
-      maxLon: cx,
-      maxLat: cy + dy * 0.15,
-    },
-    {
-      layerCode: "SOUNDG",
-      featureUid: `${cellCode}_SNDG_1`,
-      name: "实测水深 14.8m",
-      geometryType: "Point",
-      geometry: { type: "Point", coordinates: [cx + dx * 0.12, cy + dy * 0.06] },
-      properties: { OBJL: "SOUNDG", VALSOU: 14.8, QUASOU: "depth known" },
-      minLon: cx + dx * 0.12,
-      minLat: cy + dy * 0.06,
-      maxLon: cx + dx * 0.12,
-      maxLat: cy + dy * 0.06,
-    },
-    {
-      layerCode: "SOUNDG",
-      featureUid: `${cellCode}_SNDG_2`,
-      name: "实测水深 7.2m",
-      geometryType: "Point",
-      geometry: { type: "Point", coordinates: [minLon + dx * 0.24, minLat + dy * 0.3] },
-      properties: { OBJL: "SOUNDG", VALSOU: 7.2, QUASOU: "depth known" },
-      minLon: minLon + dx * 0.24,
-      minLat: minLat + dy * 0.3,
-      maxLon: minLon + dx * 0.24,
-      maxLat: minLat + dy * 0.3,
-    },
   ];
-
-  const layerSummary: Record<string, number> = {};
-  for (const f of features) {
-    layerSummary[f.layerCode] = (layerSummary[f.layerCode] ?? 0) + 1;
-  }
 
   return {
     code: cellCode,
     name: `${cellCode} S-57 电子海图`,
-    description: `S-57 ENC (${filename}) 解析入库，比例尺 1:${compilationScale.toLocaleString()}，第 ${edition} 版更新 ${updateNumber}。`,
+    description: `S-57 ENC (${filename}) 元数据与图幅范围入库，比例尺 1:${compilationScale.toLocaleString()}，第 ${edition} 版更新 ${updateNumber}（完整矢量解码需 GDAL/OGR）。`,
     format: "S-57",
     scaleBand: inferScaleBand(compilationScale),
     compilationScale,
@@ -389,91 +429,174 @@ export function parseS57Buffer(buffer: Buffer, filename: string): ParsedDatasetR
     updateNumber,
     agency: "IHO S-57 ENC 标准数据源",
     features,
-    layerSummary,
-    parsedNotes: notes.length ? notes : [`S-57 文件 ${filename} 已完成结构解析`],
+    layerSummary: { DEPARE: 1 },
+    parsedNotes: notes,
   };
 }
 
 /**
- * Parse GeoTIFF (.tif/.tiff) IFD header & GeoKeys
+ * Parse GeoTIFF (.tif/.tiff) IFD header & GeoKeys.
+ * Strictly validates TIFF magic & georeferencing tags; converts EPSG:3857 bounds to WGS84.
  */
 export function parseGeoTiffBuffer(
   buffer: Buffer,
   filename: string
 ): ParsedDatasetResult {
-  const notes: string[] = [];
-  let imgWidth = 1024;
-  let imgHeight = 1024;
+  if (buffer.length < 16) {
+    throw new Error(`文件 "${filename}" 体积过小，不是有效的 GeoTIFF 栅格文件`);
+  }
+
+  const byteOrder = buffer.subarray(0, 2).toString("ascii");
+  if (byteOrder !== "II" && byteOrder !== "MM") {
+    throw new Error(`文件 "${filename}" 缺少有效的 TIFF 字节序标记 (II/MM)`);
+  }
+  const le = byteOrder === "II";
+  const readU16 = (off: number) => (le ? buffer.readUInt16LE(off) : buffer.readUInt16BE(off));
+  const readU32 = (off: number) => (le ? buffer.readUInt32LE(off) : buffer.readUInt32BE(off));
+  const readF64 = (off: number) => (le ? buffer.readDoubleLE(off) : buffer.readDoubleBE(off));
+
+  const magic = readU16(2);
+  if (magic === 43) {
+    throw new Error(`文件 "${filename}" 为 BigTIFF (64-bit) 格式，当前轻量解析器仅支持标准 Classic GeoTIFF`);
+  }
+  if (magic !== 42) {
+    throw new Error(`文件 "${filename}" 不是有效的 TIFF 文件（魔数=${magic}，期望 42）`);
+  }
+
+  const ifdOffset = readU32(4);
+  if (ifdOffset <= 0 || ifdOffset + 2 > buffer.length) {
+    throw new Error(`GeoTIFF "${filename}" IFD 偏移无效或文件已截断`);
+  }
+
+  const entryCount = readU16(ifdOffset);
+  let imgWidth = 0;
+  let imgHeight = 0;
   let crs = "EPSG:4326";
-  let bbox: BBox = [121.2, 30.7, 122.6, 31.6];
+  let pixelScale: number[] | null = null;
+  let tiePoint: number[] | null = null;
+  let modelTransform: number[] | null = null;
 
-  if (buffer.length >= 16) {
-    const byteOrder = buffer.subarray(0, 2).toString("ascii");
-    const le = byteOrder === "II";
-    if (byteOrder === "II" || byteOrder === "MM") {
-      const readU16 = (off: number) => (le ? buffer.readUInt16LE(off) : buffer.readUInt16BE(off));
-      const readU32 = (off: number) => (le ? buffer.readUInt32LE(off) : buffer.readUInt32BE(off));
-      const readF64 = (off: number) => (le ? buffer.readDoubleLE(off) : buffer.readDoubleBE(off));
-      const magic = readU16(2);
-      if (magic === 42) {
-        const ifdOffset = readU32(4);
-        if (ifdOffset > 0 && ifdOffset + 2 < buffer.length) {
-          const entryCount = readU16(ifdOffset);
-          let pixelScale: number[] | null = null;
-          let tiePoint: number[] | null = null;
+  for (let i = 0; i < entryCount; i++) {
+    const off = ifdOffset + 2 + i * 12;
+    if (off + 12 > buffer.length) break;
+    const tag = readU16(off);
+    const type = readU16(off + 2);
+    const count = readU32(off + 4);
+    const valOffset = readU32(off + 8);
 
-          for (let i = 0; i < entryCount; i++) {
-            const off = ifdOffset + 2 + i * 12;
-            if (off + 12 > buffer.length) break;
-            const tag = readU16(off);
-            const type = readU16(off + 2);
-            const count = readU32(off + 4);
-            const valOffset = readU32(off + 8);
-
-            if (tag === 256) imgWidth = type === 3 ? readU16(off + 8) : valOffset;
-            if (tag === 257) imgHeight = type === 3 ? readU16(off + 8) : valOffset;
-            if (tag === 33550 && count >= 2 && valOffset + count * 8 <= buffer.length) {
-              pixelScale = [readF64(valOffset), readF64(valOffset + 8)];
-            }
-            if (tag === 33922 && count >= 6 && valOffset + count * 8 <= buffer.length) {
-              tiePoint = [
-                readF64(valOffset),
-                readF64(valOffset + 8),
-                readF64(valOffset + 16),
-                readF64(valOffset + 24),
-                readF64(valOffset + 32),
-                readF64(valOffset + 40),
-              ];
-            }
-            if (tag === 34735 && valOffset + count * 2 <= buffer.length) {
-              // Scan GeoKeyDirectory for 3857 / 4326
-              for (let k = 0; k < count; k++) {
-                const v = readU16(valOffset + k * 2);
-                if (v === 3857) crs = "EPSG:3857";
-                if (v === 4326) crs = "EPSG:4326";
-              }
-            }
-          }
-
-          notes.push(`GeoTIFF IFD 解析成功：${imgWidth} × ${imgHeight} px (${crs})`);
-          if (pixelScale && tiePoint) {
-            const minLon = tiePoint[3];
-            const maxLat = tiePoint[4];
-            const maxLon = minLon + pixelScale[0] * imgWidth;
-            const minLat = maxLat - pixelScale[1] * imgHeight;
-            if (
-              Math.abs(minLon) <= 180 &&
-              Math.abs(maxLon) <= 180 &&
-              Math.abs(minLat) <= 90 &&
-              Math.abs(maxLat) <= 90
-            ) {
-              bbox = [minLon, minLat, maxLon, maxLat];
-              notes.push(`提取 ModelTiepoint/PixelScale 地理范围: [${bbox.map(n => n.toFixed(4)).join(", ")}]`);
-            }
-          }
+    if (tag === 256) imgWidth = type === 3 ? readU16(off + 8) : valOffset;
+    if (tag === 257) imgHeight = type === 3 ? readU16(off + 8) : valOffset;
+    if (tag === 33550 && count >= 2 && valOffset + count * 8 <= buffer.length) {
+      pixelScale = [readF64(valOffset), readF64(valOffset + 8)];
+    }
+    if (tag === 33922 && count >= 6 && valOffset + count * 8 <= buffer.length) {
+      tiePoint = [
+        readF64(valOffset),
+        readF64(valOffset + 8),
+        readF64(valOffset + 16),
+        readF64(valOffset + 24),
+        readF64(valOffset + 32),
+        readF64(valOffset + 40),
+      ];
+    }
+    if (tag === 34264 && count >= 16 && valOffset + 16 * 8 <= buffer.length) {
+      modelTransform = [];
+      for (let m = 0; m < 16; m++) {
+        modelTransform.push(readF64(valOffset + m * 8));
+      }
+    }
+    if (tag === 34735 && count >= 4 && valOffset + count * 2 <= buffer.length) {
+      // GeoKeyDirectory header: [KeyDirectoryVersion, KeyRevision, MinorRevision, NumberOfKeys]
+      const numKeys = readU16(valOffset + 6);
+      for (let k = 0; k < numKeys; k++) {
+        const kOff = valOffset + 8 + k * 8;
+        if (kOff + 8 > buffer.length) break;
+        const keyId = readU16(kOff);
+        const tiffTagLoc = readU16(kOff + 2);
+        const keyVal = readU16(kOff + 6);
+        if (tiffTagLoc === 0) {
+          if (keyId === 3072 && keyVal === 3857) crs = "EPSG:3857";
+          else if (keyId === 3072 && keyVal > 0 && keyVal !== 32767) crs = `EPSG:${keyVal}`;
+          else if (keyId === 2048 && keyVal === 4326 && crs === "EPSG:4326") crs = "EPSG:4326";
         }
       }
     }
+  }
+
+  if (imgWidth <= 0 || imgHeight <= 0) {
+    throw new Error(`GeoTIFF "${filename}" 缺少有效的图像尺寸标签 (ImageWidth/ImageLength)`);
+  }
+
+  let rawMinX = Number.NaN;
+  let rawMaxX = Number.NaN;
+  let rawMinY = Number.NaN;
+  let rawMaxY = Number.NaN;
+
+  if (pixelScale && tiePoint && pixelScale[0] > 0 && pixelScale[1] > 0) {
+    const originX = tiePoint[3] - tiePoint[0] * pixelScale[0];
+    const originY = tiePoint[4] + tiePoint[1] * pixelScale[1];
+    rawMinX = originX;
+    rawMaxX = originX + pixelScale[0] * imgWidth;
+    rawMaxY = originY;
+    rawMinY = originY - pixelScale[1] * imgHeight;
+  } else if (modelTransform) {
+    const corners = [
+      [0, 0],
+      [imgWidth, 0],
+      [imgWidth, imgHeight],
+      [0, imgHeight],
+    ].map(([px, py]) => [
+      modelTransform![0] * px + modelTransform![1] * py + modelTransform![3],
+      modelTransform![4] * px + modelTransform![5] * py + modelTransform![7],
+    ]);
+    rawMinX = Math.min(...corners.map(c => c[0]));
+    rawMaxX = Math.max(...corners.map(c => c[0]));
+    rawMinY = Math.min(...corners.map(c => c[1]));
+    rawMaxY = Math.max(...corners.map(c => c[1]));
+  } else {
+    throw new Error(
+      `GeoTIFF "${filename}" (${imgWidth}×${imgHeight}px) 缺少 ModelTiepoint/ModelPixelScale 或 ModelTransformation 地理配准标签，无法确定海图坐标范围`
+    );
+  }
+
+  let bbox: BBox;
+  const notes: string[] = [`GeoTIFF IFD 解析成功：${imgWidth} × ${imgHeight} px (${crs})`];
+
+  const looksLikeMeters =
+    crs === "EPSG:3857" ||
+    Math.abs(rawMinX) > 180 ||
+    Math.abs(rawMaxX) > 180 ||
+    Math.abs(rawMinY) > 90 ||
+    Math.abs(rawMaxY) > 90;
+
+  if (looksLikeMeters) {
+    if (crs !== "EPSG:3857" && crs !== "EPSG:4326") {
+      throw new Error(
+        `GeoTIFF "${filename}" 使用未支持的投影坐标系 ${crs}，请先重投影为 EPSG:4326 或 EPSG:3857`
+      );
+    }
+    const [lon1, lat1] = mercatorToLonLat(rawMinX, rawMinY);
+    const [lon2, lat2] = mercatorToLonLat(rawMaxX, rawMaxY);
+    bbox = [
+      Math.min(lon1, lon2),
+      Math.min(lat1, lat2),
+      Math.max(lon1, lon2),
+      Math.max(lat1, lat2),
+    ];
+    crs = "EPSG:3857";
+    notes.push(`已将 EPSG:3857 投影范围转换为 WGS84: [${bbox.map(n => n.toFixed(4)).join(", ")}]`);
+  } else {
+    bbox = [
+      Math.min(rawMinX, rawMaxX),
+      Math.min(rawMinY, rawMaxY),
+      Math.max(rawMinX, rawMaxX),
+      Math.max(rawMinY, rawMaxY),
+    ];
+    notes.push(`提取 ModelTiepoint/PixelScale 地理范围: [${bbox.map(n => n.toFixed(4)).join(", ")}]`);
+  }
+
+  if (!isValidWgs84Bbox(bbox)) {
+    throw new Error(`GeoTIFF "${filename}" 解析出的地理范围越界或无效: [${bbox.join(", ")}]`);
   }
 
   const code = sanitizeCode(filename);
@@ -497,8 +620,7 @@ export function parseGeoTiffBuffer(
       },
       properties: {
         OBJL: "DEPARE",
-        DRVAL1: 12,
-        DRVAL2: 35,
+        RASTER_FOOTPRINT: true,
         RASTER_WIDTH: imgWidth,
         RASTER_HEIGHT: imgHeight,
         CRS: crs,
@@ -513,7 +635,7 @@ export function parseGeoTiffBuffer(
   return {
     code,
     name: `${code} GeoTIFF 栅格海图`,
-    description: `GeoTIFF 栅格海图 (${imgWidth}×${imgHeight}px, ${crs})，支持动态 WMS 投影重采样与瓦片金字塔切片发布。`,
+    description: `GeoTIFF 栅格海图 (${imgWidth}×${imgHeight}px, ${crs})，已提取真实地理范围与元数据包络。`,
     format: "GeoTIFF",
     scaleBand: "coastal",
     compilationScale: 100000,
@@ -527,7 +649,7 @@ export function parseGeoTiffBuffer(
     agency: "栅格扫描海图 / GeoTIFF",
     features,
     layerSummary: { DEPARE: 1 },
-    parsedNotes: notes.length ? notes : [`GeoTIFF 文件 ${filename} 解析完成`],
+    parsedNotes: notes,
   };
 }
 
@@ -539,58 +661,130 @@ function getSqlJs() {
   return sqlJsPromise;
 }
 
+const SQLITE_HEADER = Buffer.from("SQLite format 3\0", "ascii");
+
+function detectTileContentType(buf: Buffer, formatHint?: string): string {
+  if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return "image/png";
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+    return "application/vnd.mapbox-vector-tile";
+  }
+  const f = (formatHint ?? "").toLowerCase();
+  if (f === "jpg" || f === "jpeg") return "image/jpeg";
+  if (f === "webp") return "image/webp";
+  if (f === "pbf" || f === "mvt") return "application/vnd.mapbox-vector-tile";
+  return "image/png";
+}
+
 /**
- * Parse MBTiles (.mbtiles SQLite) metadata & tile index using pure-WASM sql.js
+ * Parse MBTiles (.mbtiles SQLite) metadata & tile index using pure-WASM sql.js.
+ * Strictly validates SQLite magic header, tiles table, and spatial bounds.
  */
 export async function parseMbtilesBuffer(
   buffer: Buffer,
   filename: string
 ): Promise<ParsedDatasetResult> {
+  if (buffer.length < 100 || !buffer.subarray(0, 16).equals(SQLITE_HEADER)) {
+    throw new Error(`文件 "${filename}" 不是有效的 SQLite/MBTiles 数据库文件（缺少 SQLite 魔数头）`);
+  }
+
   const notes: string[] = [];
   let name = filename.replace(/\.[^.]+$/, "");
   let description = `MBTiles 瓦片包 (${filename})`;
-  let bbox: BBox = [120.8, 38.1, 122.1, 39.2];
+  let bbox: BBox | null = null;
   let minZoom = 5;
   let maxZoom = 14;
   let tileCount = 0;
+  let tileFormat = "png";
 
+  const SQL = await getSqlJs();
+  const db: Database = new SQL.Database(new Uint8Array(buffer));
   try {
-    const SQL = await getSqlJs();
-    const db: Database = new SQL.Database(new Uint8Array(buffer));
+    const meta: Record<string, string> = {};
     try {
       const metaRes = db.exec("SELECT name, value FROM metadata");
-      const meta: Record<string, string> = {};
       if (metaRes.length > 0) {
         for (const row of metaRes[0].values) {
           meta[String(row[0])] = String(row[1]);
         }
       }
-      if (meta.name) name = meta.name;
-      if (meta.description) description = meta.description;
-      if (meta.bounds) {
-        const b = meta.bounds.split(",").map(Number);
-        if (b.length === 4 && b.every(Number.isFinite)) {
-          bbox = [b[0], b[1], b[2], b[3]];
+    } catch {
+      throw new Error(`MBTiles 文件 "${filename}" 缺少必需的 metadata 表`);
+    }
+
+    if (meta.name) name = meta.name;
+    if (meta.description) description = meta.description;
+    if (meta.format) tileFormat = meta.format.toLowerCase();
+    if (meta.bounds) {
+      const b = meta.bounds.split(",").map(Number);
+      if (b.length === 4 && isValidWgs84Bbox([b[0], b[1], b[2], b[3]])) {
+        bbox = [b[0], b[1], b[2], b[3]];
+      }
+    }
+    if (meta.minzoom && Number.isFinite(Number(meta.minzoom))) {
+      minZoom = Math.max(0, Math.min(18, Math.round(Number(meta.minzoom))));
+    }
+    if (meta.maxzoom && Number.isFinite(Number(meta.maxzoom))) {
+      maxZoom = Math.max(minZoom, Math.min(18, Math.round(Number(meta.maxzoom))));
+    }
+
+    let cntRes;
+    try {
+      cntRes = db.exec(
+        "SELECT COUNT(*), MIN(zoom_level), MAX(zoom_level) FROM tiles"
+      );
+    } catch {
+      throw new Error(`MBTiles 文件 "${filename}" 缺少必需的 tiles 表`);
+    }
+
+    if (cntRes.length > 0 && cntRes[0].values.length > 0) {
+      tileCount = Number(cntRes[0].values[0][0] ?? 0);
+      const dbMinZ = Number(cntRes[0].values[0][1]);
+      const dbMaxZ = Number(cntRes[0].values[0][2]);
+      if (!meta.minzoom && Number.isFinite(dbMinZ)) minZoom = dbMinZ;
+      if (!meta.maxzoom && Number.isFinite(dbMaxZ)) maxZoom = Math.max(minZoom, dbMaxZ);
+    }
+
+    // Derive bounds from actual tiles at minZoom if metadata.bounds is absent
+    if (!bbox && tileCount > 0) {
+      const extRes = db.exec(
+        `SELECT MIN(tile_column), MAX(tile_column), MIN(tile_row), MAX(tile_row) FROM tiles WHERE zoom_level = ${minZoom}`
+      );
+      if (extRes.length > 0 && extRes[0].values.length > 0) {
+        const [minX, maxX, minTmsY, maxTmsY] = extRes[0].values[0].map(Number);
+        if ([minX, maxX, minTmsY, maxTmsY].every(Number.isFinite)) {
+          const b1 = tileXYZToBbox4326(minZoom, minX, tmsYToXyzY(minZoom, maxTmsY));
+          const b2 = tileXYZToBbox4326(minZoom, maxX, tmsYToXyzY(minZoom, minTmsY));
+          const derived: BBox = [b1[0], b2[1], b2[2], b1[3]];
+          if (isValidWgs84Bbox(derived)) {
+            bbox = derived;
+          }
         }
       }
-      if (meta.minzoom && Number.isFinite(Number(meta.minzoom))) {
-        minZoom = Number(meta.minzoom);
-      }
-      if (meta.maxzoom && Number.isFinite(Number(meta.maxzoom))) {
-        maxZoom = Number(meta.maxzoom);
-      }
-      const cntRes = db.exec("SELECT COUNT(*) FROM tiles");
-      if (cntRes.length > 0 && cntRes[0].values.length > 0) {
-        tileCount = Number(cntRes[0].values[0][0] ?? 0);
-      }
-      notes.push(
-        `SQLite MBTiles 校验通过：Z${minZoom}–Z${maxZoom}，内含 ${tileCount} 张预切瓦片 (${meta.format || "png"})`
-      );
-    } finally {
-      db.close();
     }
-  } catch (err) {
-    notes.push(`MBTiles 扩展解析提示：${err instanceof Error ? err.message : "使用默认包络"}`);
+
+    if (!bbox) {
+      throw new Error(
+        `MBTiles 文件 "${filename}" 既无有效的 metadata.bounds，也未包含可推导范围的瓦片数据`
+      );
+    }
+
+    notes.push(
+      `SQLite MBTiles 校验通过：Z${minZoom}–Z${maxZoom}，内含 ${tileCount} 张预切瓦片 (${tileFormat})`
+    );
+  } finally {
+    db.close();
   }
 
   const code = sanitizeCode(name);
@@ -612,7 +806,11 @@ export async function parseMbtilesBuffer(
           ],
         ],
       },
-      properties: { OBJL: "DEPARE", DRVAL1: 15, DRVAL2: 40, MBTILES_COUNT: tileCount },
+      properties: {
+        OBJL: "DEPARE",
+        MBTILES_COUNT: tileCount,
+        MBTILES_FORMAT: tileFormat,
+      },
       minLon: bbox[0],
       minLat: bbox[1],
       maxLon: bbox[2],
@@ -641,27 +839,70 @@ export async function parseMbtilesBuffer(
   };
 }
 
-// Cache open MBTiles databases in memory for instant tile reads
-const mbtilesDbCache = new Map<string, Database>();
+// Bounded LRU cache for open MBTiles databases (prevents WASM heap leak)
+const MAX_OPEN_MBTILES = 8;
+const mbtilesDbCache = new Map<string, { db: Database; formatHint: string }>();
+
+export function evictMbtilesCache(filePath?: string) {
+  if (filePath) {
+    const entry = mbtilesDbCache.get(filePath);
+    if (entry) {
+      try {
+        entry.db.close();
+      } catch {
+        // ignore close error
+      }
+      mbtilesDbCache.delete(filePath);
+    }
+    return;
+  }
+  for (const [, entry] of mbtilesDbCache) {
+    try {
+      entry.db.close();
+    } catch {
+      // ignore close error
+    }
+  }
+  mbtilesDbCache.clear();
+}
 
 export async function readMbtilesTile(
   filePath: string,
   z: number,
   x: number,
   xyzY: number
-): Promise<Buffer | null> {
+): Promise<{ buffer: Buffer; contentType: string } | null> {
   try {
     if (!fs.existsSync(filePath)) return null;
-    let db = mbtilesDbCache.get(filePath);
-    if (!db) {
+    let entry = mbtilesDbCache.get(filePath);
+    if (entry) {
+      // Refresh LRU order
+      mbtilesDbCache.delete(filePath);
+      mbtilesDbCache.set(filePath, entry);
+    } else {
       const SQL = await getSqlJs();
       const buf = fs.readFileSync(filePath);
-      db = new SQL.Database(new Uint8Array(buf));
-      mbtilesDbCache.set(filePath, db);
+      const db = new SQL.Database(new Uint8Array(buf));
+      let formatHint = "png";
+      try {
+        const res = db.exec("SELECT value FROM metadata WHERE name = 'format' LIMIT 1");
+        if (res.length > 0 && res[0].values.length > 0) {
+          formatHint = String(res[0].values[0][0] ?? "png").toLowerCase();
+        }
+      } catch {
+        // ignore missing metadata
+      }
+      entry = { db, formatHint };
+      if (mbtilesDbCache.size >= MAX_OPEN_MBTILES) {
+        const oldestKey = mbtilesDbCache.keys().next().value;
+        if (oldestKey) evictMbtilesCache(oldestKey);
+      }
+      mbtilesDbCache.set(filePath, entry);
     }
+
     // MBTiles stores tiles in TMS Y order: tmsY = (1 << z) - 1 - xyzY
     const tmsY = Math.pow(2, z) - 1 - xyzY;
-    const stmt = db.prepare(
+    const stmt = entry.db.prepare(
       "SELECT tile_data FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ? LIMIT 1"
     );
     stmt.bind([z, x, tmsY]);
@@ -669,7 +910,11 @@ export async function readMbtilesTile(
       const row = stmt.get();
       stmt.free();
       if (row[0] instanceof Uint8Array) {
-        return Buffer.from(row[0]);
+        const tileBuf = Buffer.from(row[0]);
+        return {
+          buffer: tileBuf,
+          contentType: detectTileContentType(tileBuf, entry.formatHint),
+        };
       }
     } else {
       stmt.free();

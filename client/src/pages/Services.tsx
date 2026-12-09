@@ -1,3 +1,5 @@
+import { useAuth } from "@/_core/hooks/useAuth";
+import { startLogin } from "@/const";
 import { AppShell } from "@/components/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,6 +15,7 @@ import {
   type S52Palette,
 } from "@shared/nautical";
 import {
+  AlertTriangle,
   Check,
   Code2,
   Eye,
@@ -33,7 +36,9 @@ import { Link } from "wouter";
 
 export default function Services() {
   const utils = trpc.useUtils();
-  const { data: services, isLoading } = trpc.services.list.useQuery();
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
+  const { data: services, isLoading, isError, error, refetch } = trpc.services.list.useQuery();
   const [selectedId, setSelectedId] = useState<number | null>(null);
 
   // Local editable S-52 style state
@@ -46,7 +51,9 @@ export default function Services() {
   const [showGrid, setShowGrid] = useState(false);
   const [enabledLayers, setEnabledLayers] = useState<string[]>([]);
   const [previewTick, setPreviewTick] = useState(0);
+  const [previewApiKeyDraft, setPreviewApiKeyDraft] = useState("");
   const [previewApiKey, setPreviewApiKey] = useState("");
+  const [imgStatus, setImgStatus] = useState<"loading" | "loaded" | "error">("loading");
 
   const selected = useMemo(() => {
     if (!services || services.length === 0) return null;
@@ -64,6 +71,8 @@ export default function Services() {
     setShowLabels(selected.showLabels);
     setShowGrid(selected.showGrid);
     setEnabledLayers(selected.enabledLayers);
+    setPreviewApiKeyDraft("");
+    setPreviewApiKey("");
   }, [selected?.id]);
 
   const updateConfigMut = trpc.services.updateConfig.useMutation({
@@ -117,6 +126,10 @@ export default function Services() {
     previewTick,
   ]);
 
+  useEffect(() => {
+    if (liveWmsPreviewUrl) setImgStatus("loading");
+  }, [liveWmsPreviewUrl]);
+
   const toggleLayer = (code: string) => {
     setEnabledLayers(prev => {
       if (prev.includes(code)) {
@@ -130,6 +143,21 @@ export default function Services() {
     });
   };
 
+  if (isError) {
+    return (
+      <AppShell>
+        <div className="h-[60vh] flex flex-col items-center justify-center gap-3 text-center">
+          <AlertTriangle className="w-8 h-8 text-rose-400" />
+          <p className="text-sm font-medium">服务列表加载失败</p>
+          <p className="text-xs text-muted-foreground">{error?.message}</p>
+          <Button size="sm" variant="outline" onClick={() => void refetch()}>
+            <RefreshCw className="w-3.5 h-3.5 mr-1.5" /> 重新加载
+          </Button>
+        </div>
+      </AppShell>
+    );
+  }
+
   if (isLoading) {
     return (
       <AppShell>
@@ -142,6 +170,28 @@ export default function Services() {
 
   return (
     <AppShell>
+      {!isAdmin && (
+        <div className="max-w-[1600px] mx-auto mb-4 rounded-lg border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-amber-200 flex items-center gap-2">
+            <Lock className="w-3.5 h-3.5 shrink-0" />
+            当前为只读模式。启停服务、修改协议开关、切换公开/私有策略与保存 S-52 样式需要管理员权限。
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 text-xs border-amber-500/40 text-amber-200 hover:bg-amber-500/20"
+            onClick={() => {
+              try {
+                startLogin();
+              } catch (err) {
+                toast.error(err instanceof Error ? err.message : "未配置登录入口");
+              }
+            }}
+          >
+            登录管理员账号
+          </Button>
+        </div>
+      )}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 max-w-[1600px] mx-auto">
         {/* Left: Published Services List */}
         <div className="xl:col-span-4 space-y-3">
@@ -243,6 +293,7 @@ export default function Services() {
                   <Button
                     size="sm"
                     variant="outline"
+                    disabled={updateConfigMut.isPending}
                     onClick={() =>
                       updateConfigMut.mutate({
                         id: selected.id,
@@ -306,6 +357,7 @@ export default function Services() {
                       <span className="text-xs font-mono">{item.label}</span>
                       <Switch
                         checked={item.val}
+                        disabled={updateConfigMut.isPending}
                         onCheckedChange={checked =>
                           updateConfigMut.mutate({ id: selected.id, [item.key]: checked })
                         }
@@ -332,6 +384,7 @@ export default function Services() {
                   </div>
                   <Switch
                     checked={selected.accessMode === "private"}
+                    disabled={updateConfigMut.isPending}
                     onCheckedChange={checked =>
                       updateConfigMut.mutate({
                         id: selected.id,
@@ -358,7 +411,11 @@ export default function Services() {
                 <Button
                   size="sm"
                   disabled={updateStyleMut.isPending}
-                  onClick={() =>
+                  onClick={() => {
+                    if (!(shallowContour <= safetyContour && safetyContour <= deepContour)) {
+                      toast.error("等深线必须满足：浅水等深线 ≤ 安全等深线 ≤ 深水等深线");
+                      return;
+                    }
                     updateStyleMut.mutate({
                       id: selected.id,
                       s52Palette: palette,
@@ -369,8 +426,8 @@ export default function Services() {
                       showLabels,
                       showGrid,
                       enabledLayers,
-                    })
-                  }
+                    });
+                  }}
                   className="bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs"
                 >
                   <Save className="w-3.5 h-3.5 mr-1.5" />
@@ -387,15 +444,28 @@ export default function Services() {
                     </span>
                     <div className="flex items-center gap-2">
                       {selected.accessMode === "private" && (
-                        <input
-                          type="password"
-                          value={previewApiKey}
-                          onChange={e => setPreviewApiKey(e.target.value)}
-                          placeholder="私有服务 API Key (cp_live_...)"
-                          className="h-6 px-2 rounded bg-background border border-amber-500/40 text-[11px] font-mono text-foreground w-48"
-                        />
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="password"
+                            value={previewApiKeyDraft}
+                            onChange={e => setPreviewApiKeyDraft(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === "Enter") setPreviewApiKey(previewApiKeyDraft.trim());
+                            }}
+                            placeholder="私有服务 API Key (回车应用)"
+                            className="h-6 px-2 rounded bg-background border border-amber-500/40 text-[11px] font-mono text-foreground w-48"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setPreviewApiKey(previewApiKeyDraft.trim())}
+                            className="h-6 px-2 rounded bg-amber-500/20 text-amber-200 border border-amber-500/40 text-[10px]"
+                          >
+                            应用
+                          </button>
+                        </div>
                       )}
                       <button
+                        type="button"
                         onClick={() => setPreviewTick(t => t + 1)}
                         className="inline-flex items-center gap-1 hover:text-cyan-300"
                       >
@@ -405,11 +475,33 @@ export default function Services() {
                   </div>
                   {selected.status === "running" && liveWmsPreviewUrl ? (
                     <div className="relative flex items-center justify-center min-h-[260px] max-h-[360px] overflow-hidden">
+                      {imgStatus === "loading" && (
+                        <div className="absolute inset-0 bg-[#040c16]/75 flex items-center justify-center gap-2 text-xs text-muted-foreground z-10">
+                          <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                          正在请求实时 WMS GetMap 渲染...
+                        </div>
+                      )}
+                      {imgStatus === "error" ? (
+                        <div className="p-6 text-center space-y-2 text-xs text-muted-foreground">
+                          <AlertTriangle className="w-6 h-6 text-amber-400 mx-auto" />
+                          <p className="text-foreground">实时预览加载失败</p>
+                          <p>
+                            {selected.accessMode === "private"
+                              ? "该服务为私有模式，请在右上角输入有效 API Key 并点击「应用」。"
+                              : !selected.enableWms
+                                ? "该服务当前未开启 OGC WMS 协议。"
+                                : "请检查服务状态或点击「重新出图」重试。"}
+                          </p>
+                        </div>
+                      ) : (
                       <img
                         src={liveWmsPreviewUrl}
                         alt="Live S-52 WMS Preview"
+                        onLoad={() => setImgStatus("loaded")}
+                        onError={() => setImgStatus("error")}
                         className="w-full h-full object-contain max-h-[360px]"
                       />
+                      )}
                     </div>
                   ) : (
                     <div className="h-[240px] flex items-center justify-center text-xs text-muted-foreground">
@@ -474,7 +566,12 @@ export default function Services() {
                       max={30}
                       step={1}
                       value={safetyContour}
-                      onChange={e => setSafetyContour(Number(e.target.value))}
+                      onChange={e => {
+                        const next = Number(e.target.value);
+                        setSafetyContour(next);
+                        if (shallowContour > next) setShallowContour(next);
+                        if (deepContour < next) setDeepContour(next);
+                      }}
                       className="w-full accent-cyan-400"
                     />
                     <div className="flex justify-between text-[10px] font-mono text-muted-foreground">
@@ -482,6 +579,30 @@ export default function Services() {
                       <span>10m (标准)</span>
                       <span>20m (大型货轮)</span>
                       <span>30m (VLCC)</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
+                      <label className="flex items-center justify-between rounded bg-background/70 border border-border px-2 py-1">
+                        <span className="text-muted-foreground">浅水等深线</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={safetyContour}
+                          value={shallowContour}
+                          onChange={e => setShallowContour(Math.max(0, Math.min(safetyContour, Number(e.target.value) || 0)))}
+                          className="w-12 text-right font-mono bg-transparent focus:outline-none text-cyan-300"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between rounded bg-background/70 border border-border px-2 py-1">
+                        <span className="text-muted-foreground">深水等深线</span>
+                        <input
+                          type="number"
+                          min={safetyContour}
+                          max={200}
+                          value={deepContour}
+                          onChange={e => setDeepContour(Math.max(safetyContour, Math.min(200, Number(e.target.value) || safetyContour)))}
+                          className="w-12 text-right font-mono bg-transparent focus:outline-none text-cyan-300"
+                        />
+                      </label>
                     </div>
                   </div>
 

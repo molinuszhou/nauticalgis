@@ -172,7 +172,9 @@ export const gisServices = mysqlTable("gis_services", {
   totalRequests: bigint("totalRequests", { mode: "number" }).default(0).notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+}, table => [
+  index("idx_gis_services_dataset").on(table.datasetId),
+]);
 
 export type GisService = typeof gisServices.$inferSelect;
 export type InsertGisService = typeof gisServices.$inferInsert;
@@ -296,7 +298,11 @@ export const serviceMetrics = mysqlTable(
     clientIp: varchar("clientIp", { length: 64 }),
     createdAt: timestamp("createdAt").defaultNow().notNull(),
   },
-  table => [index("idx_metrics_created_protocol").on(table.createdAt, table.protocol)]
+  table => [
+    index("idx_metrics_created_protocol").on(table.createdAt, table.protocol),
+    index("idx_metrics_service_created").on(table.serviceId, table.createdAt),
+    index("idx_metrics_apikey_created").on(table.apiKeyId, table.createdAt),
+  ]
 );
 
 export type ServiceMetric = typeof serviceMetrics.$inferSelect;
@@ -315,7 +321,10 @@ export const auditLogs = mysqlTable(
     details: text("details"),
     createdAt: timestamp("createdAt").defaultNow().notNull(),
   },
-  table => [index("idx_audit_created").on(table.createdAt)]
+  table => [
+    index("idx_audit_created").on(table.createdAt),
+    index("idx_audit_action_created").on(table.action, table.createdAt),
+  ]
 );
 
 export type AuditLog = typeof auditLogs.$inferSelect;

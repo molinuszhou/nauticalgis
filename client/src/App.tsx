@@ -6,8 +6,8 @@ import { lazy, Suspense } from "react";
 import { Route, Switch } from "wouter";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { ThemeProvider } from "./contexts/ThemeContext";
-import Overview from "./pages/Overview";
 
+const Overview = lazy(() => import("./pages/Overview"));
 const Datasets = lazy(() => import("./pages/Datasets"));
 const Services = lazy(() => import("./pages/Services"));
 const Tiles = lazy(() => import("./pages/Tiles"));

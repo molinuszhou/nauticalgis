@@ -1,3 +1,5 @@
+import { useAuth } from "@/_core/hooks/useAuth";
+import { startLogin } from "@/const";
 import { AppShell } from "@/components/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,13 +20,16 @@ import { trpc } from "@/lib/trpc";
 import { formatBytes } from "@shared/nautical";
 import {
   Activity,
+  AlertTriangle,
   Ban,
   Check,
   Copy,
   Globe,
   KeyRound,
+  Loader2,
   Lock,
   Plus,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Trash2,
@@ -34,10 +39,21 @@ import { toast } from "sonner";
 
 export default function Security() {
   const utils = trpc.useUtils();
-  const { data: keys } = trpc.security.listKeys.useQuery();
+  const { user, loading: authLoading } = useAuth();
+  const isAdmin = user?.role === "admin";
+
+  const {
+    data: keys,
+    isError: keysError,
+    refetch: refetchKeys,
+  } = trpc.security.listKeys.useQuery(undefined, { enabled: isAdmin, retry: false });
   const { data: services } = trpc.services.list.useQuery();
-  const { data: auditLogs } = trpc.security.listAuditLogs.useQuery({ limit: 80 });
-  const { data: recentRequests } = trpc.security.listRecentRequests.useQuery({ limit: 50 });
+  const { data: auditLogs, refetch: refetchAudit } = trpc.security.listAuditLogs.useQuery(
+    { limit: 80 },
+    { enabled: isAdmin, retry: false }
+  );
+  const { data: recentRequests, refetch: refetchRequests } =
+    trpc.security.listRecentRequests.useQuery({ limit: 50 }, { enabled: isAdmin, retry: false });
 
   const [createOpen, setCreateOpen] = useState(false);
   const [keyName, setKeyName] = useState("");
@@ -68,6 +84,7 @@ export default function Security() {
       void utils.security.listKeys.invalidate();
       void utils.security.listAuditLogs.invalidate();
     },
+    onError: e => toast.error(e.message),
   });
 
   const deleteKeyMut = trpc.security.deleteKey.useMutation({
@@ -75,6 +92,7 @@ export default function Security() {
       toast.success("API 密钥记录已删除");
       void utils.security.listKeys.invalidate();
     },
+    onError: e => toast.error(e.message),
   });
 
   const updateAccessMut = trpc.services.updateConfig.useMutation({
@@ -83,15 +101,77 @@ export default function Security() {
       void utils.services.list.invalidate();
       void utils.security.listAuditLogs.invalidate();
     },
+    onError: e => toast.error(e.message),
   });
 
   const toggleSvcScope = (id: number) => {
     setSelectedSvcIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
   };
 
+  if (authLoading) {
+    return (
+      <AppShell>
+        <div className="h-[60vh] flex items-center justify-center">
+          <Loader2 className="w-7 h-7 animate-spin text-sky-400" />
+        </div>
+      </AppShell>
+    );
+  }
+
+  if (!isAdmin) {
+    return (
+      <AppShell>
+        <div className="max-w-lg mx-auto my-16 rounded-xl border border-border bg-card/90 p-8 text-center space-y-4">
+          <div className="w-12 h-12 rounded-full bg-amber-500/15 border border-amber-500/35 flex items-center justify-center mx-auto">
+            <Lock className="w-6 h-6 text-amber-400" />
+          </div>
+          <div className="space-y-1.5">
+            <h2 className="text-base font-semibold">需要管理员权限访问安全与审计中心</h2>
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              为满足生产级安全隔离要求，API 密钥管理、服务访问控制、运维操作审计日志与 OGC 调用流水仅对已登录的管理员账号开放。
+            </p>
+          </div>
+          <Button
+            size="sm"
+            className="bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold"
+            onClick={() => {
+              try {
+                startLogin();
+              } catch (err) {
+                toast.error(err instanceof Error ? err.message : "未配置登录入口");
+              }
+            }}
+          >
+            登录管理员账号
+          </Button>
+        </div>
+      </AppShell>
+    );
+  }
+
   return (
     <AppShell>
       <div className="space-y-5 max-w-[1600px] mx-auto">
+        {keysError && (
+          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 flex items-center justify-between text-xs text-rose-200">
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400" />
+              加载密钥与审计数据失败，请重试。
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs"
+              onClick={() => {
+                void refetchKeys();
+                void refetchAudit();
+                void refetchRequests();
+              }}
+            >
+              <RefreshCw className="w-3 h-3 mr-1" /> 重试
+            </Button>
+          </div>
+        )}
         {/* Newly Issued Raw Key One-Time Banner */}
         {newlyIssuedKey && (
           <div className="rounded-xl border border-emerald-500/50 bg-emerald-500/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -108,10 +188,14 @@ export default function Security() {
               <Button
                 size="sm"
                 onClick={async () => {
-                  await navigator.clipboard.writeText(newlyIssuedKey);
-                  setCopiedKey(true);
-                  toast.success("已复制完整 API Key");
-                  setTimeout(() => setCopiedKey(false), 2000);
+                  try {
+                    await navigator.clipboard.writeText(newlyIssuedKey);
+                    setCopiedKey(true);
+                    toast.success("已复制完整 API Key");
+                    setTimeout(() => setCopiedKey(false), 2000);
+                  } catch {
+                    toast.error("浏览器未授予剪贴板权限，请手动选中复制");
+                  }
                 }}
                 className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs"
               >
@@ -202,6 +286,7 @@ export default function Security() {
                             <Button
                               size="sm"
                               variant="ghost"
+                              disabled={revokeKeyMut.isPending}
                               onClick={() => revokeKeyMut.mutate({ id: k.id })}
                               className="h-7 px-2 text-xs text-amber-300 hover:bg-amber-500/15"
                             >
@@ -211,6 +296,7 @@ export default function Security() {
                           <Button
                             size="sm"
                             variant="ghost"
+                            disabled={deleteKeyMut.isPending}
                             onClick={() => deleteKeyMut.mutate({ id: k.id })}
                             className="h-7 px-2 text-xs text-destructive hover:bg-destructive/15"
                           >
@@ -260,6 +346,7 @@ export default function Security() {
                   </div>
                   <Switch
                     checked={s.accessMode === "private"}
+                    disabled={updateAccessMut.isPending}
                     onCheckedChange={checked =>
                       updateAccessMut.mutate({
                         id: s.id,
@@ -277,6 +364,7 @@ export default function Security() {
         <Card className="bg-card/90 border-border">
           <CardContent className="p-4">
             <Tabs defaultValue="audit">
+              <div className="flex flex-wrap items-center justify-between gap-2">
               <TabsList className="bg-secondary/70 border border-border">
                 <TabsTrigger value="audit" className="text-xs">
                   <ShieldCheck className="w-3.5 h-3.5 mr-1.5" />
@@ -287,6 +375,18 @@ export default function Security() {
                   实时 OGC 接口调用流水 ({recentRequests?.length ?? 0})
                 </TabsTrigger>
               </TabsList>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-xs text-muted-foreground"
+                onClick={() => {
+                  void refetchAudit();
+                  void refetchRequests();
+                }}
+              >
+                <RefreshCw className="w-3.5 h-3.5 mr-1" /> 刷新日志
+              </Button>
+              </div>
 
               <TabsContent value="audit" className="mt-3">
                 <div className="overflow-x-auto rounded-lg border border-border">
@@ -348,7 +448,17 @@ export default function Security() {
                             </Badge>
                             {r.operation}
                           </td>
-                          <td className="px-3 py-2 text-emerald-400">{r.statusCode}</td>
+                          <td
+                            className={`px-3 py-2 font-semibold ${
+                              r.statusCode >= 500
+                                ? "text-rose-400"
+                                : r.statusCode >= 400
+                                  ? "text-amber-400"
+                                  : "text-emerald-400"
+                            }`}
+                          >
+                            {r.statusCode}
+                          </td>
                           <td className="px-3 py-2">
                             {r.cacheHit ? (
                               <span className="text-emerald-400">HIT</span>

@@ -13,8 +13,8 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { trpc } from "@/lib/trpc";
-import { Check, Code2, Copy, KeyRound, Play, Terminal } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, Check, Code2, Copy, KeyRound, Play, RefreshCw, Terminal } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 type DebugOp =
@@ -39,7 +39,7 @@ function lonLatToTile(lon: number, lat: number, z: number) {
 }
 
 export default function Integrate() {
-  const { data: services } = trpc.services.list.useQuery();
+  const { data: services, isError, refetch } = trpc.services.list.useQuery();
   const initialSlug = useMemo(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get("service") ?? "";
@@ -67,6 +67,16 @@ export default function Integrate() {
     imageUrl?: string;
     textBody?: string;
   } | null>(null);
+  const lastObjectUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (lastObjectUrlRef.current) {
+        URL.revokeObjectURL(lastObjectUrlRef.current);
+        lastObjectUrlRef.current = null;
+      }
+    };
+  }, []);
 
   const activeService = useMemo(() => {
     if (!services || services.length === 0) return null;
@@ -87,10 +97,14 @@ export default function Integrate() {
   };
 
   const copyText = async (id: string, text: string) => {
-    await navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    toast.success("已复制到剪贴板");
-    setTimeout(() => setCopiedId(null), 1800);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      toast.success("已复制到剪贴板");
+      setTimeout(() => setCopiedId(null), 1800);
+    } catch {
+      toast.error("浏览器未授予剪贴板权限，请手动选中复制");
+    }
   };
 
   const endpoints = useMemo(() => {
@@ -150,6 +164,7 @@ export default function Integrate() {
     const xyzUrl = withKey(`${origin}/api/gis/xyz/${code}/{z}/{x}/{y}.png`);
     const wmsBase = `${origin}/api/gis/wms/${code}`;
     const tileJsonUrl = withKey(`${origin}/api/gis/tilejson/${code}.json`);
+    const safeKeyLiteral = apiKey.trim() ? JSON.stringify(apiKey.trim()) : "";
 
     return {
       leaflet: `import L from "leaflet";
@@ -163,7 +178,7 @@ const encWms = L.tileLayer.wms("${wmsBase}", {
   format: "image/png",
   transparent: true,
   version: "1.3.0",
-  safety_contour: "${activeService?.safetyContour ?? 10}",${apiKey.trim() ? `\n  api_key: "${apiKey.trim()}",` : ""}
+  safety_contour: "${activeService?.safetyContour ?? 10}",${safeKeyLiteral ? `\n  api_key: ${safeKeyLiteral},` : ""}
 }).addTo(map);
 
 // 方式 2：接入高性能 XYZ 瓦片金字塔
@@ -198,7 +213,7 @@ const map = new Map({
         params: {
           LAYERS: "${code}",
           STYLES: "${activeService?.s52Palette ?? "day"}",
-          TILED: true,${apiKey.trim() ? `\n          API_KEY: "${apiKey.trim()}",` : ""}
+          TILED: true,${safeKeyLiteral ? `\n          API_KEY: ${safeKeyLiteral},` : ""}
         },
       }),
     }),
@@ -259,7 +274,7 @@ const wmsProvider = new Cesium.WebMapServiceImageryProvider({
   parameters: {
     transparent: true,
     format: "image/png",
-    styles: "${activeService?.s52Palette ?? "day"}",${apiKey.trim() ? `\n    api_key: "${apiKey.trim()}",` : ""}
+    styles: "${activeService?.s52Palette ?? "day"}",${safeKeyLiteral ? `\n    api_key: ${safeKeyLiteral},` : ""}
   },
 });`,
 
@@ -290,7 +305,8 @@ const wmsProvider = new Cesium.WebMapServiceImageryProvider({
     const bbox = `${ds.bboxMinLon},${ds.bboxMinLat},${ds.bboxMaxLon},${ds.bboxMaxLat}`;
     const cLon = (ds.bboxMinLon + ds.bboxMaxLon) / 2;
     const cLat = (ds.bboxMinLat + ds.bboxMaxLat) / 2;
-    const z = Math.max(0, Math.min(18, Number(debugZoom) || 9));
+    const parsedZ = Number.parseInt(debugZoom, 10);
+    const z = Number.isNaN(parsedZ) ? 9 : Math.max(0, Math.min(18, parsedZ));
     const tile = lonLatToTile(cLon, cLat, z);
 
     let url = "";
@@ -332,16 +348,25 @@ const wmsProvider = new Cesium.WebMapServiceImageryProvider({
     setDebugLoading(true);
     const t0 = performance.now();
     try {
-      const resp = await fetch(url);
+      const headers: Record<string, string> = {};
+      if (apiKey.trim()) {
+        headers["X-API-Key"] = apiKey.trim();
+      }
+      const resp = await fetch(url, { headers });
       const latencyMs = Math.round(performance.now() - t0);
       const contentType = resp.headers.get("content-type") ?? "unknown";
       const cacheHeader = resp.headers.get("x-tile-cache") ?? "N/A";
       const renderHeader = resp.headers.get("x-render-time-ms") ?? "—";
       const rateRemaining = resp.headers.get("x-ratelimit-remaining") ?? "无限制";
 
+      if (lastObjectUrlRef.current) {
+        URL.revokeObjectURL(lastObjectUrlRef.current);
+        lastObjectUrlRef.current = null;
+      }
       if (contentType.startsWith("image/")) {
         const blob = await resp.blob();
         const imageUrl = URL.createObjectURL(blob);
+        lastObjectUrlRef.current = imageUrl;
         setDebugResult({
           url,
           status: resp.status,
@@ -377,6 +402,17 @@ const wmsProvider = new Cesium.WebMapServiceImageryProvider({
   return (
     <AppShell>
       <div className="space-y-5 max-w-[1600px] mx-auto">
+        {isError && (
+          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 flex items-center justify-between text-xs text-rose-200">
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400" />
+              加载海图服务列表失败，请重试。
+            </span>
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void refetch()}>
+              <RefreshCw className="w-3 h-3 mr-1" /> 重试
+            </Button>
+          </div>
+        )}
         {/* Service Selector & Optional API Key Bar */}
         <Card className="bg-card/90 border-border">
           <CardContent className="p-4 flex flex-col md:flex-row md:items-end gap-4">

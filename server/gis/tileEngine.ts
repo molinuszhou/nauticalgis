@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import {
   chartDatasets,
   chartFeatures,
@@ -20,12 +20,20 @@ import {
   tileXYZToBbox4326,
   type BBox,
 } from "./projections";
-import { renderChartPng } from "./s52Renderer";
+import { RENDERER_VERSION, renderChartPngAsync } from "./s52Renderer";
 
-// In-memory LRU tile buffer cache for ultra-low-latency tile serving
+// Byte-bounded true LRU tile buffer cache for low-latency tile serving
 const MAX_MEM_TILES = 600;
+const MAX_MEM_BYTES = 48 * 1024 * 1024; // 48 MiB ceiling
+let currentMemBytes = 0;
 const memTileCache = new Map<string, { buffer: Buffer; contentType: string }>();
+const inFlightTiles = new Map<string, Promise<{ buffer: Buffer; contentType: string; cacheHit: boolean; renderMs: number }>>();
+const serviceCacheGeneration = new Map<number, number>();
 const statsRefreshTimestamps = new Map<number, number>();
+
+function getServiceGeneration(serviceId: number): number {
+  return serviceCacheGeneration.get(serviceId) ?? 0;
+}
 
 function scheduleCacheStatsRefresh(serviceId: number) {
   const now = Date.now();
@@ -36,7 +44,9 @@ function scheduleCacheStatsRefresh(serviceId: number) {
 }
 
 // In-memory dataset features cache (invalidated when dataset updated/deleted)
+const MAX_CACHED_DATASETS = 12;
 const featureCache = new Map<number, { features: ChartFeature[]; cachedAt: number }>();
+const inFlightFeatureLoads = new Map<number, Promise<ChartFeature[]>>();
 const FEATURE_TTL_MS = 60_000;
 
 export function invalidateFeatureCache(datasetId?: number) {
@@ -47,27 +57,78 @@ export function invalidateFeatureCache(datasetId?: number) {
 export function clearMemoryTileCacheForService(serviceId?: number) {
   if (serviceId === undefined) {
     memTileCache.clear();
+    currentMemBytes = 0;
     return;
   }
+  serviceCacheGeneration.set(serviceId, getServiceGeneration(serviceId) + 1);
   const prefix = `${serviceId}:`;
   for (const key of Array.from(memTileCache.keys())) {
-    if (key.startsWith(prefix)) memTileCache.delete(key);
+    if (key.startsWith(prefix)) {
+      const entry = memTileCache.get(key);
+      if (entry) currentMemBytes = Math.max(0, currentMemBytes - entry.buffer.length);
+      memTileCache.delete(key);
+    }
   }
 }
 
 export async function loadDatasetFeatures(datasetId: number): Promise<ChartFeature[]> {
   const existing = featureCache.get(datasetId);
   if (existing && Date.now() - existing.cachedAt < FEATURE_TTL_MS) {
+    featureCache.delete(datasetId);
+    featureCache.set(datasetId, existing);
     return existing.features;
   }
+  const inflight = inFlightFeatureLoads.get(datasetId);
+  if (inflight) return inflight;
+
+  const promise = (async () => {
+    const db = await getDb();
+    if (!db) return [];
+    const rows = await db
+      .select()
+      .from(chartFeatures)
+      .where(eq(chartFeatures.datasetId, datasetId));
+    if (featureCache.size >= MAX_CACHED_DATASETS) {
+      const oldestKey = featureCache.keys().next().value;
+      if (oldestKey !== undefined) featureCache.delete(oldestKey);
+    }
+    featureCache.set(datasetId, { features: rows, cachedAt: Date.now() });
+    return rows;
+  })();
+  inFlightFeatureLoads.set(datasetId, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlightFeatureLoads.delete(datasetId);
+  }
+}
+
+/**
+ * Spatial SQL viewport query pushing BBOX and optional layer filtering to MySQL indexes.
+ */
+export async function queryDatasetFeaturesInBbox(
+  datasetId: number,
+  bbox: BBox,
+  layerCodes?: string[],
+  limit?: number
+): Promise<ChartFeature[]> {
   const db = await getDb();
   if (!db) return [];
-  const rows = await db
+  const conditions = [
+    eq(chartFeatures.datasetId, datasetId),
+    lte(chartFeatures.minLon, bbox[2]),
+    gte(chartFeatures.maxLon, bbox[0]),
+    lte(chartFeatures.minLat, bbox[3]),
+    gte(chartFeatures.maxLat, bbox[1]),
+  ];
+  if (layerCodes && layerCodes.length > 0) {
+    conditions.push(inArray(chartFeatures.layerCode, layerCodes));
+  }
+  const baseQuery = db
     .select()
     .from(chartFeatures)
-    .where(eq(chartFeatures.datasetId, datasetId));
-  featureCache.set(datasetId, { features: rows, cachedAt: Date.now() });
-  return rows;
+    .where(and(...conditions));
+  return typeof limit === "number" ? baseQuery.limit(limit) : baseQuery;
 }
 
 export function buildRenderOptions(
@@ -86,7 +147,10 @@ export function buildRenderOptions(
   };
 }
 
-export function computeStyleHash(options: S52RenderOptions): string {
+export function computeStyleHash(
+  options: S52RenderOptions,
+  meta?: { datasetRevision?: string; tileSize?: number }
+): string {
   const payload = JSON.stringify({
     p: options.palette,
     sc: options.safetyContour,
@@ -96,16 +160,31 @@ export function computeStyleHash(options: S52RenderOptions): string {
     sl: options.showLabels,
     sg: options.showGrid,
     l: [...options.enabledLayers].sort(),
+    r: RENDERER_VERSION,
+    dr: meta?.datasetRevision ?? "1.0",
+    ts: meta?.tileSize ?? 256,
   });
   return crypto.createHash("md5").update(payload).digest("hex").slice(0, 16);
 }
 
 function setMemTile(key: string, buffer: Buffer, contentType: string) {
-  if (memTileCache.size >= MAX_MEM_TILES) {
+  const existing = memTileCache.get(key);
+  if (existing) {
+    currentMemBytes = Math.max(0, currentMemBytes - existing.buffer.length);
+    memTileCache.delete(key);
+  }
+  while (
+    memTileCache.size >= MAX_MEM_TILES ||
+    (currentMemBytes + buffer.length > MAX_MEM_BYTES && memTileCache.size > 0)
+  ) {
     const oldest = memTileCache.keys().next().value;
-    if (oldest) memTileCache.delete(oldest);
+    if (!oldest) break;
+    const oldEntry = memTileCache.get(oldest);
+    if (oldEntry) currentMemBytes = Math.max(0, currentMemBytes - oldEntry.buffer.length);
+    memTileCache.delete(oldest);
   }
   memTileCache.set(key, { buffer, contentType });
+  currentMemBytes += buffer.length;
 }
 
 export async function getOrRenderTile(params: {
@@ -121,12 +200,19 @@ export async function getOrRenderTile(params: {
   const start = Date.now();
   const { service, dataset, scheme, z, x, y, styleOverride, persistToDb = true } = params;
   const options = buildRenderOptions(service, styleOverride);
-  const styleHash = computeStyleHash(options);
+  const datasetRevision = `${dataset.id}:${dataset.edition}.${dataset.updateNumber}`;
+  const styleHash = computeStyleHash(options, {
+    datasetRevision,
+    tileSize: service.tileSize || 256,
+  });
   const memKey = `${service.id}:${scheme}:${styleHash}:${z}:${x}:${y}`;
+  const generationAtStart = getServiceGeneration(service.id);
 
-  // 1. Check in-memory LRU cache
+  // 1. Check in-memory true LRU cache (refresh recency on hit)
   const memHit = memTileCache.get(memKey);
   if (memHit) {
+    memTileCache.delete(memKey);
+    memTileCache.set(memKey, memHit);
     return {
       buffer: memHit.buffer,
       contentType: memHit.contentType,
@@ -135,6 +221,14 @@ export async function getOrRenderTile(params: {
     };
   }
 
+  // Single-flight deduplication for concurrent misses on the exact same tile
+  const pending = inFlightTiles.get(memKey);
+  if (pending) {
+    const shared = await pending;
+    return { ...shared, cacheHit: true, renderMs: Math.max(1, Date.now() - start) };
+  }
+
+  const work = (async () => {
   // 2. Check MySQL persistent tile_cache
   const db = await getDb();
   if (db) {
@@ -175,17 +269,17 @@ export async function getOrRenderTile(params: {
   if (dataset.format === "MBTiles" && dataset.localFilePath && scheme === "EPSG:3857") {
     const nativeTile = await readMbtilesTile(dataset.localFilePath, z, x, y);
     if (nativeTile) {
-      setMemTile(memKey, nativeTile, "image/png");
+      setMemTile(memKey, nativeTile.buffer, nativeTile.contentType);
       return {
-        buffer: nativeTile,
-        contentType: "image/png",
+        buffer: nativeTile.buffer,
+        contentType: nativeTile.contentType,
         cacheHit: false,
         renderMs: Math.max(1, Date.now() - start),
       };
     }
   }
 
-  // 4. Render tile dynamically via S-52 Engine
+  // 4. Render tile dynamically via S-52 Engine (non-blocking worker thread)
   const tileBbox =
     scheme === "EPSG:3857" ? tileXYZToBbox4326(z, x, y) : tile4326ToBbox(z, x, y);
   const dsBbox: BBox = [
@@ -197,7 +291,6 @@ export async function getOrRenderTile(params: {
 
   let featuresToDraw: ChartFeature[] = [];
   if (bboxesIntersect(tileBbox, dsBbox)) {
-    const allFeatures = await loadDatasetFeatures(dataset.id);
     // Filter with slight buffer for labels/symbols near tile edges
     const padLon = (tileBbox[2] - tileBbox[0]) * 0.25;
     const padLat = (tileBbox[3] - tileBbox[1]) * 0.25;
@@ -207,12 +300,21 @@ export async function getOrRenderTile(params: {
       tileBbox[2] + padLon,
       tileBbox[3] + padLat,
     ];
-    featuresToDraw = allFeatures.filter(f =>
-      bboxesIntersect([f.minLon, f.minLat, f.maxLon, f.maxLat], padded)
-    );
+    if (dataset.featureCount > 2500) {
+      featuresToDraw = await queryDatasetFeaturesInBbox(
+        dataset.id,
+        padded,
+        options.enabledLayers
+      );
+    } else {
+      const allFeatures = await loadDatasetFeatures(dataset.id);
+      featuresToDraw = allFeatures.filter(f =>
+        bboxesIntersect([f.minLon, f.minLat, f.maxLon, f.maxLat], padded)
+      );
+    }
   }
 
-  const buffer = renderChartPng({
+  const buffer = await renderChartPngAsync({
     bbox4326: tileBbox,
     width: service.tileSize || 256,
     height: service.tileSize || 256,
@@ -224,10 +326,13 @@ export async function getOrRenderTile(params: {
     zoomHint: z,
   });
 
-  setMemTile(memKey, buffer, "image/png");
+  const stillCurrent = getServiceGeneration(service.id) === generationAtStart;
+  if (stillCurrent) {
+    setMemTile(memKey, buffer, "image/png");
+  }
 
-  // Persist tiles intersecting the chart footprint into MySQL tile_cache
-  if (persistToDb && db && bboxesIntersect(tileBbox, dsBbox)) {
+  // Persist tiles intersecting the chart footprint into MySQL tile_cache (only if no purge intervened)
+  if (persistToDb && stillCurrent && db && bboxesIntersect(tileBbox, dsBbox)) {
     const dataBase64 = buffer.toString("base64");
     await db
       .insert(tileCache)
@@ -259,6 +364,14 @@ export async function getOrRenderTile(params: {
     cacheHit: false,
     renderMs: Math.max(1, Date.now() - start),
   };
+  })();
+
+  inFlightTiles.set(memKey, work);
+  try {
+    return await work;
+  } finally {
+    inFlightTiles.delete(memKey);
+  }
 }
 
 export async function refreshServiceCacheStats(serviceId: number) {
@@ -320,10 +433,29 @@ export async function getServiceZoomBreakdown(serviceId: number) {
 }
 
 // Track cancelled job IDs in memory
+// Track active and cancelled jobs; also poll DB status across replicas
 const cancelledJobs = new Set<number>();
+const activeServiceJobs = new Map<number, number>(); // serviceId -> jobId
 
 export function cancelTileJob(jobId: number) {
   cancelledJobs.add(jobId);
+}
+
+export function cancelServiceJobs(serviceId: number) {
+  const activeJobId = activeServiceJobs.get(serviceId);
+  if (activeJobId !== undefined) {
+    cancelledJobs.add(activeJobId);
+  }
+}
+
+export function cancelAllActiveJobs() {
+  for (const jobId of Array.from(activeServiceJobs.values())) {
+    cancelledJobs.add(jobId);
+  }
+}
+
+export function isServiceJobActive(serviceId: number): boolean {
+  return activeServiceJobs.has(serviceId);
 }
 
 /**
@@ -337,6 +469,23 @@ export function launchTileSeedingJob(jobId: number) {
       const jobRows = await db.select().from(tileJobs).where(eq(tileJobs.id, jobId)).limit(1);
       if (jobRows.length === 0) return;
       const job = jobRows[0];
+      if (job.status === "cancelled" || cancelledJobs.has(jobId)) {
+        cancelledJobs.delete(jobId);
+        return;
+      }
+
+      if (activeServiceJobs.has(job.serviceId)) {
+        await db
+          .update(tileJobs)
+          .set({
+            status: "failed",
+            errorMessage: "该服务已有正在运行的瓦片构建任务，请等待完成后重试",
+            completedAt: new Date(),
+          })
+          .where(eq(tileJobs.id, jobId));
+        return;
+      }
+      activeServiceJobs.set(job.serviceId, jobId);
 
       const svcRows = await db
         .select()
@@ -378,7 +527,7 @@ export function launchTileSeedingJob(jobId: number) {
         await purgeServiceTileCache(service.id);
       }
 
-      const { tiles } = enumerateTilesForBbox(
+      const { tiles, totalEstimated, capped } = enumerateTilesForBbox(
         bbox,
         job.minZoom,
         job.maxZoom,
@@ -392,6 +541,9 @@ export function launchTileSeedingJob(jobId: number) {
           status: "running",
           totalTiles: tiles.length,
           processedTiles: 0,
+          errorMessage: capped
+            ? `提示：本次估算共 ${totalEstimated} 张瓦片，受单批上限约束仅构建前 ${tiles.length} 张（请缩小缩放级别或分区域增量构建）`
+            : null,
           startedAt: new Date(),
         })
         .where(eq(tileJobs.id, jobId));
@@ -413,6 +565,18 @@ export function launchTileSeedingJob(jobId: number) {
             .where(eq(tileJobs.id, jobId));
           await refreshServiceCacheStats(service.id);
           return;
+        }
+        if (processed > 0 && processed % 12 === 0) {
+          const check = await db
+            .select({ status: tileJobs.status })
+            .from(tileJobs)
+            .where(eq(tileJobs.id, jobId))
+            .limit(1);
+          if (!check.length || check[0].status === "cancelled") {
+            cancelledJobs.delete(jobId);
+            await refreshServiceCacheStats(service.id);
+            return;
+          }
         }
 
         const res = await getOrRenderTile({
@@ -462,6 +626,10 @@ export function launchTileSeedingJob(jobId: number) {
         })
         .where(eq(tileJobs.id, jobId))
         .catch(() => {});
+    } finally {
+      for (const [svcId, activeId] of Array.from(activeServiceJobs.entries())) {
+        if (activeId === jobId) activeServiceJobs.delete(svcId);
+      }
     }
   });
 }

@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import {
   apiKeys,
   auditLogs,
@@ -729,6 +729,21 @@ async function runSeedInternal(): Promise<void> {
   const db = await getDb();
   if (!db) return;
 
+  // Security remediation (P0-02): always remove previously hardcoded demo API keys if present.
+  const legacyHashes = [
+    crypto.createHash("sha256").update("cp_live_shanghai_demo_key_2026a1b2").digest("hex"),
+    crypto.createHash("sha256").update("cp_live_vts_dispatch_key_90f4e8c1").digest("hex"),
+  ];
+  await db.delete(apiKeys).where(inArray(apiKeys.keyHash, legacyHashes)).catch(() => undefined);
+
+  // Production deployments require explicit opt-in for demo seed fixtures.
+  if (process.env.CHARTPUB_DISABLE_DEMO_SEED === "true") {
+    return;
+  }
+  if (process.env.NODE_ENV === "production" && process.env.CHARTPUB_ALLOW_DEMO_SEED !== "true") {
+    return;
+  }
+
   const done = await db
     .select()
     .from(systemState)
@@ -992,39 +1007,8 @@ async function runSeedInternal(): Promise<void> {
   }
 
   // Seed 2 initial API Keys
-  const demoKey1 = "cp_live_shanghai_demo_key_2026a1b2";
-  const demoKey2 = "cp_live_vts_dispatch_key_90f4e8c1";
-  const hashKey = (k: string) => crypto.createHash("sha256").update(k).digest("hex");
-
-  await db
-    .insert(apiKeys)
-    .values([
-      {
-        name: "海事 VTS 监控大屏生产密钥",
-        keyPrefix: demoKey1.slice(0, 14),
-        keyHash: hashKey(demoKey1),
-        keyMasked: `${demoKey1.slice(0, 14)}••••••••${demoKey1.slice(-4)}`,
-        status: "active",
-        serviceIds: [],
-        allowedDomains: [],
-        rateLimitPerMin: 600,
-        requestCount: 18420,
-        lastUsedAt: new Date(Date.now() - 120_000),
-      },
-      {
-        name: "第三方港口调度 GIS 接入密钥",
-        keyPrefix: demoKey2.slice(0, 14),
-        keyHash: hashKey(demoKey2),
-        keyMasked: `${demoKey2.slice(0, 14)}••••••••${demoKey2.slice(-4)}`,
-        status: "active",
-        serviceIds: serviceIds.slice(0, 2),
-        allowedDomains: ["localhost", "*.port-dispatch.cn"],
-        rateLimitPerMin: 180,
-        requestCount: 5910,
-        lastUsedAt: new Date(Date.now() - 900_000),
-      },
-    ])
-    .onDuplicateKeyUpdate({ set: { status: "active" } });
+  // API Keys are intentionally NOT seeded with hardcoded secrets;
+  // administrators must issue scoped keys explicitly via Security Console.
 
   // Seed completed historical tile job so Tile Pyramid page shows rich history
   if (serviceIds.length > 0) {

@@ -1,3 +1,5 @@
+import { useAuth } from "@/_core/hooks/useAuth";
+import { startLogin } from "@/const";
 import { AppShell } from "@/components/AppShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,6 +25,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { trpc } from "@/lib/trpc";
 import { formatBytes, SCALE_BAND_LABELS, type ScaleBand } from "@shared/nautical";
 import {
+  AlertTriangle,
   Database,
   Download,
   Edit3,
@@ -31,13 +34,15 @@ import {
   Globe,
   Layers,
   Loader2,
+  Lock,
   Plus,
+  RefreshCw,
   Rocket,
   Search,
   Trash2,
   UploadCloud,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useLocation } from "wouter";
 
@@ -174,6 +179,8 @@ function downloadSampleGeoJson() {
 
 export default function Datasets() {
   const [, setLocation] = useLocation();
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
   const [search, setSearch] = useState("");
   const [formatFilter, setFormatFilter] = useState("all");
   const [scaleFilter, setScaleFilter] = useState("all");
@@ -185,7 +192,15 @@ export default function Datasets() {
   const [uploadName, setUploadName] = useState("");
   const [uploadAgency, setUploadAgency] = useState("中国海事局 (CNMSA)");
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const xhrRef = useRef<XMLHttpRequest | null>(null);
+
+  useEffect(() => {
+    return () => {
+      xhrRef.current?.abort();
+    };
+  }, []);
 
   // Detail/Edit state
   const [detailId, setDetailId] = useState<number | null>(null);
@@ -207,7 +222,7 @@ export default function Datasets() {
   const [pubSafety, setPubSafety] = useState(10);
 
   const utils = trpc.useUtils();
-  const { data: datasets, isLoading } = trpc.datasets.list.useQuery({
+  const { data: datasets, isLoading, isError, error, refetch } = trpc.datasets.list.useQuery({
     search,
     format: formatFilter,
     scaleBand: scaleFilter,
@@ -262,7 +277,12 @@ export default function Datasets() {
       toast.error("请选择需要上传的海图文件");
       return;
     }
+    if (selectedFile.size > 50 * 1024 * 1024) {
+      toast.error("文件大小超过 50 MB 上限，请压缩或裁剪后再上传");
+      return;
+    }
     setUploading(true);
+    setUploadProgress(0);
     try {
       const form = new FormData();
       form.append("file", selectedFile);
@@ -270,18 +290,49 @@ export default function Datasets() {
       if (uploadName.trim()) form.append("name", uploadName.trim());
       if (uploadAgency.trim()) form.append("agency", uploadAgency.trim());
 
-      const resp = await fetch("/api/datasets/upload", {
-        method: "POST",
-        body: form,
-      });
-      const json = (await resp.json()) as {
+      const json = await new Promise<{
         dataset?: { code: string; name: string; featureCount: number };
         parsedNotes?: string[];
         error?: string;
-      };
-      if (!resp.ok) {
-        throw new Error(json.error || "上传失败");
-      }
+      }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhrRef.current = xhr;
+        xhr.open("POST", "/api/datasets/upload");
+        xhr.withCredentials = true;
+        xhr.upload.onprogress = evt => {
+          if (evt.lengthComputable && evt.total > 0) {
+            setUploadProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
+          }
+        };
+        xhr.onload = () => {
+          xhrRef.current = null;
+          let parsed: { dataset?: { code: string; name: string; featureCount: number }; parsedNotes?: string[]; error?: string } = {};
+          try {
+            parsed = JSON.parse(xhr.responseText || "{}");
+          } catch {
+            parsed = { error: `上传失败 (HTTP ${xhr.status})` };
+          }
+          if (xhr.status >= 200 && xhr.status < 300) {
+            setUploadProgress(100);
+            resolve(parsed);
+          } else if (xhr.status === 401 || xhr.status === 403) {
+            reject(new Error(parsed.error || "仅已登录的管理员可执行数据上传入库，请先登录管理员账号"));
+          } else if (xhr.status === 413) {
+            reject(new Error(parsed.error || "上传文件超过 50 MB 上限"));
+          } else {
+            reject(new Error(parsed.error || `上传解析失败 (HTTP ${xhr.status})`));
+          }
+        };
+        xhr.onerror = () => {
+          xhrRef.current = null;
+          reject(new Error("网络异常，海图文件上传中断"));
+        };
+        xhr.onabort = () => {
+          xhrRef.current = null;
+          reject(new Error("已取消文件上传"));
+        };
+        xhr.send(form);
+      });
       toast.success(
         `入库成功：${json.dataset?.code}（解析 ${json.dataset?.featureCount ?? 0} 个物标要素）`,
         { description: json.parsedNotes?.join("；") }
@@ -290,11 +341,13 @@ export default function Datasets() {
       setSelectedFile(null);
       setUploadCode("");
       setUploadName("");
+      setUploadProgress(0);
       void utils.datasets.list.invalidate();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "上传解析失败");
     } finally {
       setUploading(false);
+      xhrRef.current = null;
     }
   };
 
@@ -328,6 +381,28 @@ export default function Datasets() {
   return (
     <AppShell>
       <div className="space-y-5 max-w-[1600px] mx-auto">
+        {!isAdmin && (
+          <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-amber-200 flex items-center gap-2">
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+              当前处于只读浏览模式。上传入库、编辑元数据、发布服务与删除数据集需要管理员权限。
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs border-amber-500/40 text-amber-200 hover:bg-amber-500/20"
+              onClick={() => {
+                try {
+                  startLogin();
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "未配置登录入口");
+                }
+              }}
+            >
+              登录管理员账号
+            </Button>
+          </div>
+        )}
         {/* Toolbar */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5 flex-1">
@@ -407,7 +482,18 @@ export default function Datasets() {
         </div>
 
         {/* Dataset Cards List */}
-        {isLoading ? (
+        {isError ? (
+          <Card className="bg-card border-rose-500/40">
+            <CardContent className="py-12 text-center space-y-3">
+              <AlertTriangle className="w-8 h-8 text-rose-400 mx-auto" />
+              <p className="text-sm font-medium">海图数据集加载失败</p>
+              <p className="text-xs text-muted-foreground">{error?.message}</p>
+              <Button size="sm" variant="outline" onClick={() => void refetch()}>
+                <RefreshCw className="w-3.5 h-3.5 mr-1.5" /> 重新加载
+              </Button>
+            </CardContent>
+          </Card>
+        ) : isLoading ? (
           <div className="py-20 flex justify-center">
             <Loader2 className="w-6 h-6 animate-spin text-sky-400" />
           </div>
@@ -581,7 +667,15 @@ export default function Datasets() {
       </div>
 
       {/* Upload Dataset Dialog */}
-      <Dialog open={uploadOpen} onOpenChange={setUploadOpen}>
+      <Dialog
+        open={uploadOpen}
+        onOpenChange={open => {
+          if (!open && uploading) {
+            xhrRef.current?.abort();
+          }
+          setUploadOpen(open);
+        }}
+      >
         <DialogContent className="bg-card border-border max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -605,6 +699,11 @@ export default function Datasets() {
                 className="hidden"
                 onChange={e => {
                   const file = e.target.files?.[0] ?? null;
+                  if (file && file.size > 50 * 1024 * 1024) {
+                    toast.error("单文件不能超过 50 MB，请重新选择");
+                    e.target.value = "";
+                    return;
+                  }
                   setSelectedFile(file);
                   if (file && !uploadName) {
                     setUploadName(file.name.replace(/\.[^.]+$/, ""));
@@ -623,11 +722,26 @@ export default function Datasets() {
                 <div>
                   <p className="text-sm font-medium text-foreground">点击选择海图源文件</p>
                   <p className="text-xs text-muted-foreground mt-0.5">
-                    单文件最大支持 50MB，自动识别 S-57 / GeoTIFF / MBTiles / GeoJSON
+                    单文件最大支持 50MB，自动识别 S-100 (HDF5/GML/S-101/ZIP) / S-57 / GeoTIFF / MBTiles / GeoJSON
                   </p>
                 </div>
               )}
             </div>
+
+            {uploading && (
+              <div className="space-y-1.5">
+                <div className="flex justify-between text-[11px] font-mono text-muted-foreground">
+                  <span>{uploadProgress < 99 ? "正在上传源文件..." : "服务端正在解析与空间入库..."}</span>
+                  <span className="text-cyan-300">{uploadProgress}%</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-secondary overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-sky-500 to-cyan-400 transition-all"
+                    style={{ width: `${uploadProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
@@ -777,7 +891,11 @@ export default function Datasets() {
                 <Button
                   size="sm"
                   disabled={updateMetaMut.isPending}
-                  onClick={() =>
+                  onClick={() => {
+                    if (editMinZ > editMaxZ) {
+                      toast.error("最小推荐层级不能大于最大推荐层级");
+                      return;
+                    }
                     updateMetaMut.mutate({
                       id: detailData.dataset.id,
                       name: editName,
@@ -787,8 +905,8 @@ export default function Datasets() {
                       agency: editAgency,
                       minZoom: editMinZ,
                       maxZoom: editMaxZ,
-                    })
-                  }
+                    });
+                  }}
                   className="bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs"
                 >
                   保存元数据修改
@@ -946,6 +1064,10 @@ export default function Datasets() {
               disabled={!publishDs || !pubSlug || publishMut.isPending}
               onClick={() => {
                 if (!publishDs) return;
+                if (!/^[a-z0-9][a-z0-9-_]{1,62}$/.test(pubSlug)) {
+                  toast.error("服务标识须以小写字母或数字开头，长度 2-63 位，仅允许小写字母、数字、连字符和下划线");
+                  return;
+                }
                 publishMut.mutate({
                   datasetId: publishDs.id,
                   serviceCode: pubSlug,
