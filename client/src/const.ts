@@ -15,6 +15,10 @@ export { COOKIE_NAME, ONE_YEAR_MS } from "@shared/const";
 export const startLogin = () => {
   const oauthPortalUrl = window.__MANUS_CONFIG__?.oauthPortalUrl;
   const appId = window.__MANUS_CONFIG__?.projectId;
+  if ((!oauthPortalUrl || !appId) && window.__MANUS_CONFIG__?.localAuthEnabled) {
+    window.dispatchEvent(new CustomEvent("chartpub:open-local-login"));
+    return;
+  }
   if (!oauthPortalUrl || !appId) throw new Error("Manus login is not configured");
   const redirectUri = `${window.location.origin}/api/oauth/callback`;
 

@@ -66,7 +66,13 @@ export function AppShell({
 }) {
   const [location] = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [localLoginOpen, setLocalLoginOpen] = useState(false);
+  const [loginUsername, setLoginUsername] = useState("admin");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginSubmitting, setLoginSubmitting] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
   const { user, loading: authLoading, logout } = useAuth();
+  const utils = trpc.useUtils();
   const {
     data: status,
     isError: statusError,
@@ -83,6 +89,43 @@ export function AppShell({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [mobileOpen]);
+
+  useEffect(() => {
+    const onOpenLocalLogin = () => {
+      setLoginError(null);
+      setLoginPassword("");
+      setLocalLoginOpen(true);
+    };
+    window.addEventListener("chartpub:open-local-login", onOpenLocalLogin);
+    return () => window.removeEventListener("chartpub:open-local-login", onOpenLocalLogin);
+  }, []);
+
+  const handleLocalLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError(null);
+    setLoginSubmitting(true);
+    try {
+      const resp = await fetch("/api/auth/local-login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ username: loginUsername.trim(), password: loginPassword }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setLoginError(data.error || "登录失败，请检查账号密码");
+        return;
+      }
+      await utils.auth.me.invalidate();
+      setLocalLoginOpen(false);
+      setLoginPassword("");
+      toast.success("管理员登录成功");
+    } catch {
+      setLoginError("网络请求失败，请检查服务连通性");
+    } finally {
+      setLoginSubmitting(false);
+    }
+  };
 
   const handleLogin = () => {
     try {
@@ -357,6 +400,69 @@ export function AppShell({
           {children}
         </main>
       </div>
+
+      {localLoginOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+          <div className="w-full max-w-sm rounded-xl border border-border bg-card p-6 shadow-2xl">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
+                <BrandMark />
+                <div>
+                  <h2 className="text-sm font-semibold text-foreground">管理员登录</h2>
+                  <p className="text-[11px] text-muted-foreground">ChartPub 自托管控制台</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLocalLoginOpen(false)}
+                className="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-secondary"
+                aria-label="关闭登录窗口"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={e => void handleLocalLoginSubmit(e)} className="space-y-3.5">
+              <div>
+                <label className="block text-xs text-muted-foreground mb-1">管理员账号</label>
+                <input
+                  type="text"
+                  required
+                  autoComplete="username"
+                  value={loginUsername}
+                  onChange={e => setLoginUsername(e.target.value)}
+                  className="w-full px-3 py-2 rounded-md text-sm bg-background border border-border text-foreground focus:outline-none focus:ring-2 focus:ring-sky-500/50"
+                  placeholder="admin"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-muted-foreground mb-1">密码</label>
+                <input
+                  type="password"
+                  required
+                  autoComplete="current-password"
+                  value={loginPassword}
+                  onChange={e => setLoginPassword(e.target.value)}
+                  className="w-full px-3 py-2 rounded-md text-sm bg-background border border-border text-foreground focus:outline-none focus:ring-2 focus:ring-sky-500/50"
+                  placeholder="请输入管理员密码"
+                />
+              </div>
+              {loginError && (
+                <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-md px-3 py-2">
+                  {loginError}
+                </div>
+              )}
+              <button
+                type="submit"
+                disabled={loginSubmitting}
+                className="w-full py-2 px-4 rounded-md text-sm font-medium bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-slate-950 transition-colors"
+              >
+                {loginSubmitting ? "正在验证..." : "登录控制台"}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
