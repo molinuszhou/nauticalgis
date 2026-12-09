@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import initSqlJs, { type Database } from "sql.js";
-import type { ChartFormat, ScaleBand } from "../../shared/nautical";
+import type { ChartFormat, S100CatalogMetadata, ScaleBand } from "../../shared/nautical";
 import { computeGeometryBbox, type BBox } from "./projections";
 
 export interface ParsedFeatureInput {
@@ -37,6 +37,7 @@ export interface ParsedDatasetResult {
   features: ParsedFeatureInput[];
   layerSummary: Record<string, number>;
   parsedNotes: string[];
+  s100Meta?: S100CatalogMetadata | null;
 }
 
 function inferScaleBand(scale: number): ScaleBand {

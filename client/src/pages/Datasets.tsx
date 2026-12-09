@@ -43,10 +43,71 @@ import { useLocation } from "wouter";
 
 const FORMAT_COLORS: Record<string, string> = {
   "S-57": "bg-sky-500/15 text-sky-300 border-sky-500/35",
+  "S-100": "bg-cyan-500/15 text-cyan-200 border-cyan-400/45",
+  "S-101": "bg-cyan-500/15 text-cyan-200 border-cyan-400/45",
+  "S-102": "bg-blue-500/15 text-blue-200 border-blue-400/45",
+  "S-104": "bg-indigo-500/15 text-indigo-200 border-indigo-400/45",
+  "S-111": "bg-teal-500/15 text-teal-200 border-teal-400/45",
+  "S-122": "bg-emerald-500/15 text-emerald-200 border-emerald-400/45",
+  "S-124": "bg-amber-500/15 text-amber-200 border-amber-400/45",
   GeoTIFF: "bg-amber-500/15 text-amber-300 border-amber-500/35",
   MBTiles: "bg-purple-500/15 text-purple-300 border-purple-500/35",
   GeoJSON: "bg-emerald-500/15 text-emerald-300 border-emerald-500/35",
 };
+
+function downloadSampleS124Gml() {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<S124:Dataset xmlns:S124="http://www.iho.int/S124/1.0" xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:S100="http://www.iho.int/s100gml/5.0">
+  <DatasetIdentificationInformation>
+    <productSpecification>INT.IHO.S-124.1.0</productSpecification>
+    <datasetFileIdentifier>124CN00DEMO01</datasetFileIdentifier>
+    <datasetTitle>东海示例航行警告 S-124 GML</datasetTitle>
+    <datasetReferenceDate>2026-12-09</datasetReferenceDate>
+    <datasetEdition>1</datasetEdition>
+    <datasetProducer>中国海事局 MSI</datasetProducer>
+  </DatasetIdentificationInformation>
+  <gml:boundedBy>
+    <gml:Envelope srsName="EPSG:4326">
+      <gml:lowerCorner>30.70 121.85</gml:lowerCorner>
+      <gml:upperCorner>31.35 122.55</gml:upperCorner>
+    </gml:Envelope>
+  </gml:boundedBy>
+  <member>
+    <S124:NavigationalWarningFeaturePart gml:id="NW_DEMO_1">
+      <featureName>沪航警 099/26 · 航道疏浚施工警戒区</featureName>
+      <warningType>Dredging Operations</warningType>
+      <information>耙吸挖泥船在北槽航道施工，请船舶减速慢行并注意避让。</information>
+      <geometry>
+        <gml:Polygon srsName="EPSG:4326">
+          <gml:exterior>
+            <gml:LinearRing>
+              <gml:posList>31.08 122.05 31.08 122.28 31.22 122.28 31.22 122.05 31.08 122.05</gml:posList>
+            </gml:LinearRing>
+          </gml:exterior>
+        </gml:Polygon>
+      </geometry>
+    </S124:NavigationalWarningFeaturePart>
+  </member>
+  <member>
+    <S124:NavigationalWarningFeaturePart gml:id="NW_DEMO_2">
+      <featureName>航行警告：暗礁水深实测 5.8m</featureName>
+      <warningType>Shoal Reported</warningType>
+      <geometry>
+        <gml:Point srsName="EPSG:4326">
+          <gml:pos>30.92 122.34</gml:pos>
+        </gml:Point>
+      </geometry>
+    </S124:NavigationalWarningFeaturePart>
+  </member>
+</S124:Dataset>`;
+  const blob = new Blob([xml], { type: "application/gml+xml" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "124CN00DEMO01_warnings.gml";
+  a.click();
+  URL.revokeObjectURL(url);
+}
 
 function downloadSampleGeoJson() {
   const sample = {
@@ -281,11 +342,18 @@ export default function Datasets() {
             </div>
 
             <Select value={formatFilter} onValueChange={setFormatFilter}>
-              <SelectTrigger className="w-36 bg-card border-border text-xs">
+              <SelectTrigger className="w-44 bg-card border-border text-xs">
                 <SelectValue placeholder="数据格式" />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">全部格式</SelectItem>
+                <SelectItem value="S-100-ALL">全部 IHO S-100 系列</SelectItem>
+                <SelectItem value="S-101">S-101 电子海图</SelectItem>
+                <SelectItem value="S-102">S-102 水深格网 (HDF5)</SelectItem>
+                <SelectItem value="S-104">S-104 水位潮汐 (HDF5)</SelectItem>
+                <SelectItem value="S-111">S-111 表层海流 (HDF5)</SelectItem>
+                <SelectItem value="S-122">S-122 海洋保护区 (GML)</SelectItem>
+                <SelectItem value="S-124">S-124 航行警告 (GML)</SelectItem>
                 <SelectItem value="S-57">S-57 ENC</SelectItem>
                 <SelectItem value="GeoTIFF">GeoTIFF</SelectItem>
                 <SelectItem value="MBTiles">MBTiles</SelectItem>
@@ -312,11 +380,20 @@ export default function Datasets() {
             <Button
               size="sm"
               variant="outline"
+              onClick={downloadSampleS124Gml}
+              className="border-border text-xs"
+            >
+              <Download className="w-3.5 h-3.5 mr-1.5 text-cyan-400" />
+              示例 S-124 GML
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
               onClick={downloadSampleGeoJson}
               className="border-border text-xs"
             >
               <Download className="w-3.5 h-3.5 mr-1.5 text-emerald-400" />
-              下载示例海图 GeoJSON
+              示例 GeoJSON
             </Button>
             <Button
               size="sm"
@@ -367,6 +444,14 @@ export default function Datasets() {
                           <Badge variant="outline" className="text-[11px] font-mono border-border text-muted-foreground">
                             v{ds.version} (Ed.{ds.edition}/Upd.{ds.updateNumber})
                           </Badge>
+                          {ds.s100Meta && (
+                            <Badge
+                              variant="outline"
+                              className="text-[10px] font-mono border-cyan-500/40 text-cyan-300 bg-cyan-500/10"
+                            >
+                              IHO S-100 · {ds.s100Meta.encoding}
+                            </Badge>
+                          )}
                         </div>
                         <h3 className="text-base font-semibold tracking-tight text-foreground truncate">
                           {ds.name}
@@ -504,7 +589,7 @@ export default function Datasets() {
               多源海图数据上传与自动解析
             </DialogTitle>
             <DialogDescription className="text-xs">
-              支持 S-57 ENC (.000)、GeoTIFF (.tif/.tiff)、MBTiles (.mbtiles) 及 GeoJSON (.geojson/.json)，自动解析空间范围、坐标系与 S-57 物标图层。
+              支持 IHO S-100 交换集 (.zip 含 CATALOG.XML)、S-101 (.000/.s101)、S-102/S-104/S-111 HDF5 (.h5)、S-122/S-124 GML (.gml/.xml) 以及 S-57、GeoTIFF、MBTiles、GeoJSON。
             </DialogDescription>
           </DialogHeader>
 
@@ -516,7 +601,7 @@ export default function Datasets() {
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".000,.s57,.enc,.tif,.tiff,.mbtiles,.geojson,.json"
+                accept=".000,.s57,.s101,.enc,.h5,.hdf5,.gml,.xml,.zip,.tif,.tiff,.mbtiles,.geojson,.json"
                 className="hidden"
                 onChange={e => {
                   const file = e.target.files?.[0] ?? null;

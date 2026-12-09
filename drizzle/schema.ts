@@ -13,6 +13,7 @@ import {
   uniqueIndex,
   varchar,
 } from "drizzle-orm/mysql-core";
+import type { S100CatalogMetadata } from "../shared/nautical";
 
 /**
  * Core user table backing auth flow.
@@ -40,7 +41,19 @@ export const chartDatasets = mysqlTable("chart_datasets", {
   code: varchar("code", { length: 64 }).notNull().unique(),
   name: varchar("name", { length: 255 }).notNull(),
   description: text("description"),
-  format: mysqlEnum("format", ["S-57", "GeoTIFF", "MBTiles", "GeoJSON"]).notNull(),
+  format: mysqlEnum("format", [
+    "S-57",
+    "S-100",
+    "S-101",
+    "S-102",
+    "S-104",
+    "S-111",
+    "S-122",
+    "S-124",
+    "GeoTIFF",
+    "MBTiles",
+    "GeoJSON",
+  ]).notNull(),
   scaleBand: mysqlEnum("scaleBand", [
     "overview",
     "general",
@@ -65,6 +78,7 @@ export const chartDatasets = mysqlTable("chart_datasets", {
   fileSizeBytes: bigint("fileSizeBytes", { mode: "number" }).default(0).notNull(),
   featureCount: int("featureCount").default(0).notNull(),
   layerSummary: json("layerSummary").$type<Record<string, number>>().notNull(),
+  s100Meta: json("s100Meta").$type<S100CatalogMetadata | null>(),
   storageKey: varchar("storageKey", { length: 512 }),
   localFilePath: varchar("localFilePath", { length: 512 }),
   status: mysqlEnum("status", ["ready", "processing", "error", "archived"])

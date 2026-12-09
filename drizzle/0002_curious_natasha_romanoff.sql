@@ -1,0 +1,2 @@
+ALTER TABLE `chart_datasets` MODIFY COLUMN `format` enum('S-57','S-100','S-101','S-102','S-104','S-111','S-122','S-124','GeoTIFF','MBTiles','GeoJSON') NOT NULL;--> statement-breakpoint
+ALTER TABLE `chart_datasets` ADD `s100Meta` json;

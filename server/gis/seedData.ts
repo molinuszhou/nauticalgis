@@ -734,7 +734,10 @@ async function runSeedInternal(): Promise<void> {
     .from(systemState)
     .where(eq(systemState.key, "seed_v1_complete"))
     .limit(1);
-  if (done.length > 0) return;
+  if (done.length > 0) {
+    await ensureS100SeedData(db);
+    return;
+  }
 
   // Insert 4 datasets
   const shFeatures = buildShanghaiFeatures();
@@ -1138,5 +1141,411 @@ async function runSeedInternal(): Promise<void> {
   await db
     .insert(systemState)
     .values({ key: "seed_v1_complete", value: "true" })
+    .onDuplicateKeyUpdate({ set: { value: "true" } });
+
+  await ensureS100SeedData(db);
+}
+
+/**
+ * Idempotently seed IHO S-100 demonstration datasets (S-102 HDF5 Bathymetry + S-124 GML Warnings)
+ * and their live multi-protocol OGC WebGIS services.
+ */
+async function ensureS100SeedData(db: NonNullable<Awaited<ReturnType<typeof getDb>>>) {
+  const s100Done = await db
+    .select()
+    .from(systemState)
+    .where(eq(systemState.key, "seed_s100_v1_complete"))
+    .limit(1);
+  if (s100Done.length > 0) return;
+
+  const mkPoly = (
+    layerCode: string,
+    uid: string,
+    name: string,
+    ring: number[][],
+    props: Record<string, unknown>
+  ) => makeFeature(layerCode, uid, name, "Polygon", [ring], props);
+  const mkPoint = (
+    layerCode: string,
+    uid: string,
+    name: string,
+    lon: number,
+    lat: number,
+    props: Record<string, unknown>
+  ) => makeFeature(layerCode, uid, name, "Point", [lon, lat], props);
+
+  // 1. S-102 High-Resolution Bathymetric Coverage + S-111 Surface Currents (Yangtze North Passage)
+  const s102Features: ParsedFeatureInput[] = [];
+  const minLon = 121.82;
+  const maxLon = 122.34;
+  const minLat = 31.02;
+  const maxLat = 31.34;
+  const rows = 8;
+  const cols = 10;
+  const dLon = (maxLon - minLon) / cols;
+  const dLat = (maxLat - minLat) / rows;
+
+  let cellIdx = 0;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      cellIdx++;
+      const x0 = minLon + c * dLon;
+      const y0 = minLat + r * dLat;
+      const x1 = x0 + dLon;
+      const y1 = y0 + dLat;
+      const cx = (x0 + x1) / 2;
+      const cy = (y0 + y1) / 2;
+      // Simulated deep dredged channel running NW-SE through Yangtze North Passage
+      const channelCenterLat = 31.26 - (c / cols) * 0.14;
+      const distFromAxis = Math.abs(cy - channelCenterLat);
+      const depth = Number(
+        Math.max(2.8, Math.min(28.5, 16.5 + (c / cols) * 7.5 - distFromAxis * 95)).toFixed(1)
+      );
+      s102Features.push(
+        mkPoly(
+          "BATHYG",
+          `S102_SH_C${cellIdx}`,
+          `S-102 水深格网 ${depth}m`,
+          [
+            [x0, y0],
+            [x1, y0],
+            [x1, y1],
+            [x0, y1],
+            [x0, y0],
+          ],
+          {
+            PRODUCT: "S-102",
+            DEPTH: depth,
+            UNCERTAINTY: Number((0.15 + distFromAxis * 0.8).toFixed(2)),
+            VDATUM: "Theoretical Lowest Tide (CN)",
+            GRID_RC: `${r},${c}`,
+          }
+        )
+      );
+      if ((r + c) % 2 === 0) {
+        s102Features.push(
+          mkPoint("SOUNDG", `S102_SND_${cellIdx}`, `${depth}m`, cx, cy, {
+            PRODUCT: "S-102",
+            VALSOU: depth,
+          })
+        );
+      }
+      if (r % 2 === 1 && c % 2 === 1) {
+        const speed = Number((1.1 + (c / cols) * 1.4).toFixed(1));
+        const dir = Math.round(115 + (r - 4) * 5);
+        s102Features.push(
+          mkPoint("CURRNT", `S111_CUR_${cellIdx}`, `表层海流 ${speed}kn / ${dir}°`, cx, cy, {
+            PRODUCT: "S-111",
+            SPEED: speed,
+            DIRECTION: dir,
+            UNIT: "kn",
+          })
+        );
+      }
+    }
+  }
+
+  // 2. S-124 Navigational Warnings + S-122 Marine Protected Areas (East China Sea)
+  const s124Features: ParsedFeatureInput[] = [
+    mkPoly(
+      "NAVWNG",
+      "S124_ES_2026_018",
+      "沪航警 018/26 · 长江口外海底光缆抢修施工区",
+      [
+        [122.15, 31.18],
+        [122.42, 31.18],
+        [122.42, 31.34],
+        [122.15, 31.34],
+        [122.15, 31.18],
+      ],
+      {
+        PRODUCT: "S-124",
+        warningNumber: "CN-ES-2026-018",
+        warningType: "Submarine Cable Operations",
+        information: "铺缆船作业中，无关船舶请保持 1 海里安全距离并谨慎驾驶。",
+        publicationTime: "2026-12-08T00:00:00Z",
+      }
+    ),
+    mkPoly(
+      "NAVWNG",
+      "S124_ES_2026_024",
+      "浙航警 024/26 · 舟山外海风机吊装警戒区",
+      [
+        [122.48, 30.22],
+        [122.76, 30.22],
+        [122.76, 30.46],
+        [122.48, 30.46],
+        [122.48, 30.22],
+      ],
+      {
+        PRODUCT: "S-124",
+        warningNumber: "CN-ES-2026-024",
+        warningType: "Offshore Wind Construction",
+        information: "大型起重船进行海上风电基础施工，禁止进入施工警戒区。",
+        publicationTime: "2026-12-08T06:00:00Z",
+      }
+    ),
+    mkPoint("NAVWNG", "S124_ES_SHOAL_01", "航行警告：九段沙东缘水深变浅至 6.4m", 122.08, 31.14, {
+      PRODUCT: "S-124",
+      warningNumber: "CN-ES-2026-031",
+      warningType: "Uncharted Shoal",
+      reportedDepth: 6.4,
+    }),
+    mkPoint("NAVWNG", "S124_ES_BUOY_02", "航行警告：洋山北航道 #14 灯浮标熄灭", 122.12, 30.69, {
+      PRODUCT: "S-124",
+      warningNumber: "CN-ES-2026-033",
+      warningType: "Aids to Navigation Unlit",
+    }),
+    mkPoly(
+      "MPAARE",
+      "S122_MPA_MAAN",
+      "S-122 马鞍列岛海洋特别保护区 (MPA)",
+      [
+        [122.58, 30.64],
+        [122.92, 30.64],
+        [122.92, 30.86],
+        [122.58, 30.86],
+        [122.58, 30.64],
+      ],
+      {
+        PRODUCT: "S-122",
+        categoryOfMarineProtectedArea: "Ecological Reserve",
+        restriction: "禁止抛锚与排放压载水，航速不超过 12 节",
+      }
+    ),
+    mkPoly(
+      "MPAARE",
+      "S122_MPA_SHENGSI",
+      "S-122 嵊泗列岛渔业种质资源保护区",
+      [
+        [122.26, 30.72],
+        [122.52, 30.72],
+        [122.52, 30.92],
+        [122.26, 30.92],
+        [122.26, 30.72],
+      ],
+      {
+        PRODUCT: "S-122",
+        categoryOfMarineProtectedArea: "Marine Sanctuary",
+        restriction: "核心保育区禁止底拖网作业与非必要锚泊",
+      }
+    ),
+  ];
+
+  const s100Datasets = [
+    {
+      code: "102CN00SH01",
+      name: "S-102 长江口北槽高精度水深格网与海流场",
+      description:
+        "符合 IHO S-102 Ed.2.2 HDF5 规范的高分辨率水深覆盖格网，叠加 S-111 表层海流矢量场，支持安全等深线动态分色与 WebGIS 瓦片发布。",
+      format: "S-102" as const,
+      scaleBand: "harbour" as const,
+      compilationScale: 10000,
+      crs: "EPSG:4326",
+      bboxMinLon: minLon,
+      bboxMinLat: minLat,
+      bboxMaxLon: maxLon,
+      bboxMaxLat: maxLat,
+      minZoom: 8,
+      maxZoom: 18,
+      version: "2.2.0",
+      edition: 2,
+      updateNumber: 2,
+      fileSizeBytes: 24_180_400,
+      agency: "东海航海保障中心 · IHO S-100 试验室",
+      s100Meta: {
+        productSpec: "INT.IHO.S-102.2.2",
+        encoding: "HDF5" as const,
+        featureCatalogueVersion: "2.2.0",
+        portrayalCatalogueVersion: "2.2.0",
+        verticalDatum: "Theoretical Lowest Tide (CN)",
+        horizontalDatum: "EPSG:4326",
+        gridDimensions: { rows, cols, resolutionDeg: Number(dLon.toFixed(5)) },
+        datasetFiles: ["102CN00SH01.h5"],
+        producerCode: "CNMSA-S100",
+        issueDate: "2026-12-01",
+      },
+      features: s102Features,
+    },
+    {
+      code: "124CN00ES01",
+      name: "S-124 东海实时航行警告与 S-122 海洋保护区",
+      description:
+        "符合 IHO S-124 / S-122 GML 规范的动态海事安全信息交换集，包含海上施工警戒区、浅滩变化通报及马鞍列岛海洋保护区边界。",
+      format: "S-124" as const,
+      scaleBand: "coastal" as const,
+      compilationScale: 100000,
+      crs: "EPSG:4326",
+      bboxMinLon: 121.95,
+      bboxMinLat: 30.15,
+      bboxMaxLon: 123.0,
+      bboxMaxLat: 31.42,
+      minZoom: 6,
+      maxZoom: 16,
+      version: "1.0.4",
+      edition: 1,
+      updateNumber: 4,
+      fileSizeBytes: 1_240_960,
+      agency: "中国海事局海上安全信息中心 (MSI)",
+      s100Meta: {
+        productSpec: "INT.IHO.S-124.1.0",
+        encoding: "GML" as const,
+        exchangeCatalogueId: "S100_CN_ES_MSI_20261208",
+        featureCatalogueVersion: "1.0.0",
+        portrayalCatalogueVersion: "1.0.0",
+        horizontalDatum: "EPSG:4326",
+        datasetFiles: ["124CN00ES01.gml", "CATALOG.XML"],
+        producerCode: "CNMSA-MSI",
+        issueDate: "2026-12-08",
+      },
+      features: s124Features,
+    },
+  ];
+
+  const dsIds: Record<string, number> = {};
+  for (const ds of s100Datasets) {
+    const existing = await db
+      .select()
+      .from(chartDatasets)
+      .where(eq(chartDatasets.code, ds.code))
+      .limit(1);
+    if (existing.length > 0) {
+      dsIds[ds.code] = existing[0].id;
+      continue;
+    }
+    const layerSummary: Record<string, number> = {};
+    for (const f of ds.features) {
+      layerSummary[f.layerCode] = (layerSummary[f.layerCode] ?? 0) + 1;
+    }
+    const [res] = await db.insert(chartDatasets).values({
+      code: ds.code,
+      name: ds.name,
+      description: ds.description,
+      format: ds.format,
+      scaleBand: ds.scaleBand,
+      compilationScale: ds.compilationScale,
+      crs: ds.crs,
+      bboxMinLon: ds.bboxMinLon,
+      bboxMinLat: ds.bboxMinLat,
+      bboxMaxLon: ds.bboxMaxLon,
+      bboxMaxLat: ds.bboxMaxLat,
+      minZoom: ds.minZoom,
+      maxZoom: ds.maxZoom,
+      version: ds.version,
+      edition: ds.edition,
+      updateNumber: ds.updateNumber,
+      fileSizeBytes: ds.fileSizeBytes,
+      featureCount: ds.features.length,
+      layerSummary,
+      s100Meta: ds.s100Meta,
+      status: "ready",
+      agency: ds.agency,
+    });
+    const id = Number(res.insertId);
+    dsIds[ds.code] = id;
+
+    for (let i = 0; i < ds.features.length; i += 100) {
+      const chunk = ds.features.slice(i, i + 100);
+      await db.insert(chartFeatures).values(
+        chunk.map(ft => ({
+          datasetId: id,
+          layerCode: ft.layerCode,
+          featureUid: ft.featureUid,
+          name: ft.name,
+          geometryType: ft.geometryType,
+          geometry: ft.geometry,
+          properties: ft.properties,
+          minLon: ft.minLon,
+          minLat: ft.minLat,
+          maxLon: ft.maxLon,
+          maxLat: ft.maxLat,
+        }))
+      );
+    }
+  }
+
+  const s100Services = [
+    {
+      datasetCode: "102CN00SH01",
+      serviceCode: "shanghai-s102-bathy",
+      title: "S-102 长江口高精度水深格网与海流服务",
+      abstract:
+        "IHO S-102 HDF5 水深格网与 S-111 表层海流矢量 OGC WMS/WMTS/XYZ/WFS 服务，支持动态安全等深线分级渲染。",
+      s52Palette: "day" as const,
+      safetyContour: 12,
+      shallowContour: 6,
+      deepContour: 20,
+      minZoom: 8,
+      maxZoom: 18,
+      totalRequests: 3240,
+    },
+    {
+      datasetCode: "124CN00ES01",
+      serviceCode: "eastsea-s124-warnings",
+      title: "S-124 东海航行警告与 S-122 海洋保护区服务",
+      abstract:
+        "IHO S-124 航行警告（GML）与 S-122 海洋保护区实时发布服务，可直接叠加至任意电子海图 WebGIS 客户端。",
+      s52Palette: "dusk" as const,
+      safetyContour: 10,
+      shallowContour: 5,
+      deepContour: 20,
+      minZoom: 6,
+      maxZoom: 16,
+      totalRequests: 1860,
+    },
+  ];
+
+  for (const s of s100Services) {
+    const dsId = dsIds[s.datasetCode];
+    if (!dsId) continue;
+    const existing = await db
+      .select()
+      .from(gisServices)
+      .where(eq(gisServices.serviceCode, s.serviceCode))
+      .limit(1);
+    if (existing.length > 0) continue;
+    await db.insert(gisServices).values({
+      datasetId: dsId,
+      serviceCode: s.serviceCode,
+      title: s.title,
+      abstract: s.abstract,
+      status: "running",
+      accessMode: "public",
+      enableWms: true,
+      enableWmts: true,
+      enableXyz: true,
+      enableTms: true,
+      enableWfs: true,
+      enableTileJson: true,
+      supportedCrs: ["EPSG:3857", "EPSG:4326"],
+      minZoom: s.minZoom,
+      maxZoom: s.maxZoom,
+      tileSize: 256,
+      tileFormat: "png",
+      s52Palette: s.s52Palette,
+      safetyContour: s.safetyContour,
+      shallowContour: s.shallowContour,
+      deepContour: s.deepContour,
+      showSoundings: true,
+      showLabels: true,
+      showGrid: false,
+      enabledLayers: ALL_S57_LAYER_CODES,
+      cachedTileCount: 0,
+      cacheSizeBytes: 0,
+      totalRequests: s.totalRequests,
+    });
+  }
+
+  await db.insert(auditLogs).values({
+    actor: "海图数据管理员",
+    action: "S100_ENGINE_ENABLE",
+    targetType: "dataset",
+    targetName: "102CN00SH01 & 124CN00ES01",
+    details: "启用 IHO S-100 多编码解析引擎（HDF5/GML/ISO8211/CATALOG.XML）并发布 S-102/S-124 标准服务",
+  });
+
+  await db
+    .insert(systemState)
+    .values({ key: "seed_s100_v1_complete", value: "true" })
     .onDuplicateKeyUpdate({ set: { value: "true" } });
 }

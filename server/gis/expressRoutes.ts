@@ -32,6 +32,13 @@ import {
   type ParsedDatasetResult,
 } from "./parsers";
 import {
+  isS101Iso8211Buffer,
+  parseS100ExchangeSetZip,
+  parseS100GmlBuffer,
+  parseS100Hdf5Buffer,
+  parseS101Buffer,
+} from "./s100Parser";
+import {
   bboxesIntersect,
   lonLatToMercator,
   mercatorToLonLat,
@@ -1079,7 +1086,9 @@ export function registerGisRoutes(app: Express) {
     try {
       const file = req.file;
       if (!file) {
-        res.status(400).json({ error: "请上传海图数据文件 (.000, .tif, .mbtiles, .geojson)" });
+        res.status(400).json({
+          error: "请上传海图数据文件 (.000, .s101, .h5, .gml, .zip S-100交换集, .tif, .mbtiles, .geojson)",
+        });
         return;
       }
 
@@ -1089,15 +1098,25 @@ export function registerGisRoutes(app: Express) {
 
       if (ext === ".geojson" || ext === ".json") {
         parsed = parseGeoJsonBuffer(file.buffer, filename);
+      } else if (ext === ".h5" || ext === ".hdf5") {
+        parsed = await parseS100Hdf5Buffer(file.buffer, filename);
+      } else if (ext === ".gml" || ext === ".xml") {
+        parsed = parseS100GmlBuffer(file.buffer, filename);
+      } else if (ext === ".zip") {
+        parsed = await parseS100ExchangeSetZip(file.buffer, filename);
+      } else if (ext === ".s101") {
+        parsed = parseS101Buffer(file.buffer, filename);
       } else if (ext === ".000" || ext === ".s57" || ext === ".enc") {
-        parsed = parseS57Buffer(file.buffer, filename);
+        parsed = isS101Iso8211Buffer(file.buffer, filename)
+          ? parseS101Buffer(file.buffer, filename)
+          : parseS57Buffer(file.buffer, filename);
       } else if (ext === ".tif" || ext === ".tiff") {
         parsed = parseGeoTiffBuffer(file.buffer, filename);
       } else if (ext === ".mbtiles") {
         parsed = await parseMbtilesBuffer(file.buffer, filename);
       } else {
         res.status(400).json({
-          error: `不支持的文件格式 '${ext}'。支持格式：S-57 (.000)、GeoTIFF (.tif/.tiff)、MBTiles (.mbtiles)、GeoJSON (.geojson/.json)`,
+          error: `不支持的文件格式 '${ext}'。支持格式：IHO S-100 交换集 (.zip)、S-101 (.000/.s101)、S-102/S-104/S-111 HDF5 (.h5)、S-122/S-124 GML (.gml/.xml)、S-57 (.000)、GeoTIFF (.tif)、MBTiles (.mbtiles)、GeoJSON (.geojson)`,
         });
         return;
       }
@@ -1163,6 +1182,7 @@ export function registerGisRoutes(app: Express) {
         fileSizeBytes: file.size,
         featureCount: parsed.features.length,
         layerSummary: parsed.layerSummary,
+        s100Meta: parsed.s100Meta ?? null,
         storageKey,
         localFilePath,
         status: "ready",

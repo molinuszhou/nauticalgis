@@ -333,6 +333,10 @@ export default function Preview() {
             if (code === "FAIRWY") return { color: "#22d3ee", weight: 2.2, fillOpacity: 0.14 };
             if (code === "RESARE") return { color: "#f43f5e", weight: 2, dashArray: "5 4", fillOpacity: 0.12 };
             if (code === "ACHARE") return { color: "#f59e0b", weight: 1.8, dashArray: "4 3", fillOpacity: 0.1 };
+            if (code === "NAVWNG") return { color: "#fbbf24", weight: 2.2, dashArray: "6 3", fillOpacity: 0.18 };
+            if (code === "MPAARE") return { color: "#10b981", weight: 2, dashArray: "7 4", fillOpacity: 0.14 };
+            if (code === "BATHYG") return { color: "#38bdf8", weight: 0.8, fillOpacity: 0.15 };
+            if (code === "WTRLVL") return { color: "#6366f1", weight: 1, fillOpacity: 0.15 };
             return { color: "#38bdf8", weight: 1.2, fillOpacity: 0.04 };
           },
           pointToLayer: (feature, latlng) => {
@@ -342,6 +346,10 @@ export default function Preview() {
                 ? "#fbbf24"
                 : code === "WRECKS"
                   ? "#ef4444"
+                  : code === "NAVWNG"
+                    ? "#f59e0b"
+                    : code === "CURRNT"
+                      ? "#22d3ee"
                   : code === "BOYLAT"
                     ? "#22c55e"
                     : "#38bdf8";

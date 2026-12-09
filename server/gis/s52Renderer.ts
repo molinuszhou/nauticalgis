@@ -254,6 +254,9 @@ export function renderChartSvg(req: RenderRequest): string {
     <pattern id="resHatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
       <line x1="0" y1="0" x2="0" y2="10" stroke="${pal.restrictedStroke}" stroke-width="1.2" stroke-opacity="0.45"/>
     </pattern>
+    <pattern id="navWarnHatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="${pal.lightYellow}" stroke-width="1.4" stroke-opacity="0.55"/>
+    </pattern>
   </defs>`);
 
   // Background fill (within dataset bbox if transparent, or full canvas if opaque)
@@ -269,8 +272,41 @@ export function renderChartSvg(req: RenderRequest): string {
   const rw = Math.max(0, Math.min(width + 4, dsX2) - rx);
   const rh = Math.max(0, Math.min(height + 4, dsY2) - ry);
   if (rw > 0 && rh > 0 && enabled.has("DEPARE")) {
+    const hasBathyg = (byLayer.get("BATHYG")?.length ?? 0) > 0;
     parts.push(
-      `<rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" fill="${pal.deepWater}" fill-opacity="${transparent ? "0.86" : "1"}" stroke="${pal.contour}" stroke-opacity="0.35" stroke-width="1"/>`
+      `<rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" fill="${pal.deepWater}" fill-opacity="${transparent ? (hasBathyg ? "0.45" : "0.86") : "1"}" stroke="${pal.contour}" stroke-opacity="0.35" stroke-width="1"/>`
+    );
+  }
+
+  // 0. S-102 BATHYG (High-Resolution Bathymetry Coverage color-ramped grid)
+  for (const f of byLayer.get("BATHYG") ?? []) {
+    const depth = Number(f.properties.DEPTH ?? f.properties.VALSOU ?? 12);
+    const d = polyToPath(f.geometry);
+    if (!d) continue;
+    // Continuous S-102 bathymetric color ramp sensitive to safetyContour
+    let cellFill = pal.deepWater;
+    if (depth < options.shallowContour) {
+      cellFill = options.palette === "day" ? "#4ea8de" : options.palette === "dusk" ? "#2d6a94" : "#1a4870";
+    } else if (depth < options.safetyContour) {
+      cellFill = options.palette === "day" ? "#72bce8" : options.palette === "dusk" ? "#21557a" : "#123859";
+    } else if (depth < options.deepContour) {
+      cellFill = options.palette === "day" ? "#a8d8f2" : options.palette === "dusk" ? "#16405e" : "#0b243b";
+    } else {
+      cellFill = options.palette === "day" ? "#d6eefb" : options.palette === "dusk" ? "#0f2c42" : "#061422";
+    }
+    parts.push(
+      `<path d="${d}" fill="${cellFill}" fill-opacity="${transparent ? "0.9" : "1"}" stroke="${pal.contour}" stroke-width="0.35" stroke-opacity="0.35"/>`
+    );
+  }
+
+  // 0b. S-104 WTRLVL (Water Level / Tide Elevation Grid)
+  for (const f of byLayer.get("WTRLVL") ?? []) {
+    const wl = Number(f.properties.WATER_LEVEL ?? 0);
+    const d = polyToPath(f.geometry);
+    if (!d) continue;
+    const fill = wl >= 1.5 ? "#0ea5e9" : wl >= 0.5 ? "#38bdf8" : wl >= 0 ? "#7dd3fc" : "#f59e0b";
+    parts.push(
+      `<path d="${d}" fill="${fill}" fill-opacity="0.32" stroke="${fill}" stroke-width="0.7" stroke-opacity="0.65"/>`
     );
   }
 
@@ -343,6 +379,79 @@ export function renderChartSvg(req: RenderRequest): string {
     if (d) {
       parts.push(
         `<path d="${d}" fill="url(#resHatch)" stroke="${pal.restrictedStroke}" stroke-width="1.5" stroke-dasharray="6 3 2 3"/>`
+      );
+    }
+  }
+
+  // 4b. S-122 MPAARE (Marine Protected Areas)
+  for (const f of byLayer.get("MPAARE") ?? []) {
+    const d = polyToPath(f.geometry);
+    if (d) {
+      parts.push(
+        `<path d="${d}" fill="${pal.lightGreen}" fill-opacity="0.14" stroke="${pal.lightGreen}" stroke-width="1.8" stroke-dasharray="8 4"/>`
+      );
+      if (options.showLabels && effectiveZoom >= 7) {
+        const [cx, cy] = project((f.minLon + f.maxLon) / 2, (f.minLat + f.maxLat) / 2);
+        if (cx > 12 && cx < width - 12 && cy > 12 && cy < height - 12) {
+          parts.push(
+            `<text x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" fill="${pal.lightGreen}" font-family="Liberation Sans, sans-serif" font-size="9" font-weight="bold" text-anchor="middle">MPA</text>`
+          );
+        }
+      }
+    }
+  }
+
+  // 4c. S-124 NAVWNG (Navigational Warning Zones & Point Alerts)
+  for (const f of byLayer.get("NAVWNG") ?? []) {
+    const d = polyToPath(f.geometry);
+    if (d) {
+      parts.push(
+        `<path d="${d}" fill="url(#navWarnHatch)" stroke="${pal.lightYellow}" stroke-width="2" stroke-dasharray="6 3"/>`
+      );
+    } else if (f.geometry.type === "LineString") {
+      const ld = lineToPath(f.geometry.coordinates as number[][]);
+      parts.push(
+        `<path d="${ld}" fill="none" stroke="${pal.lightYellow}" stroke-width="2.4" stroke-dasharray="6 3"/>`
+      );
+    }
+    const [cx, cy] =
+      f.geometry.type === "Point"
+        ? project(
+            (f.geometry.coordinates as [number, number])[0],
+            (f.geometry.coordinates as [number, number])[1]
+          )
+        : project((f.minLon + f.maxLon) / 2, (f.minLat + f.maxLat) / 2);
+    if (cx >= -16 && cx <= width + 16 && cy >= -16 && cy <= height + 16) {
+      parts.push(
+        `<g transform="translate(${cx.toFixed(1)},${cy.toFixed(1)})">
+          <path d="M0 -8 L7.5 6 L-7.5 6 Z" fill="${pal.lightYellow}" stroke="${pal.bg}" stroke-width="1"/>
+          <line x1="0" y1="-3" x2="0" y2="1.8" stroke="${pal.bg}" stroke-width="1.5"/>
+          <circle cx="0" cy="4" r="0.9" fill="${pal.bg}"/>
+        </g>`
+      );
+    }
+  }
+
+  // 4d. S-111 CURRNT (Surface Current Velocity Arrows)
+  for (const f of byLayer.get("CURRNT") ?? []) {
+    if (f.geometry.type !== "Point") continue;
+    const [lon, lat] = f.geometry.coordinates as [number, number];
+    const [px, py] = project(lon, lat);
+    if (px < -18 || px > width + 18 || py < -18 || py > height + 18) continue;
+    const speed = Number(f.properties.SPEED ?? 1.2);
+    const dir = Number(f.properties.DIRECTION ?? 90);
+    const arrowLen = Math.min(20, Math.max(9, 8 + speed * 3.5));
+    const curColor =
+      speed >= 2.5 ? pal.lightRed : speed >= 1.5 ? pal.lightYellow : pal.safetyContour;
+    parts.push(
+      `<g transform="translate(${px.toFixed(1)},${py.toFixed(1)}) rotate(${dir.toFixed(0)})">
+        <line x1="0" y1="${(arrowLen / 2).toFixed(1)}" x2="0" y2="${(-arrowLen / 2).toFixed(1)}" stroke="${curColor}" stroke-width="1.7" stroke-linecap="round"/>
+        <path d="M-3.2 ${(-arrowLen / 2 + 4.5).toFixed(1)} L0 ${(-arrowLen / 2).toFixed(1)} L3.2 ${(-arrowLen / 2 + 4.5).toFixed(1)}" fill="none" stroke="${curColor}" stroke-width="1.6"/>
+      </g>`
+    );
+    if (options.showLabels && effectiveZoom >= 10) {
+      parts.push(
+        `<text x="${(px + 9).toFixed(1)}" y="${(py + 3).toFixed(1)}" fill="${curColor}" font-family="Liberation Sans, sans-serif" font-size="8">${speed.toFixed(1)}kn</text>`
       );
     }
   }

@@ -222,7 +222,11 @@ export const appRouter = router({
           );
         }
         if (input?.format && input.format !== "all") {
-          filtered = filtered.filter(d => d.format === input.format);
+          if (input.format === "S-100-ALL") {
+            filtered = filtered.filter(d => d.format.startsWith("S-1"));
+          } else {
+            filtered = filtered.filter(d => d.format === input.format);
+          }
         }
         if (input?.scaleBand && input.scaleBand !== "all") {
           filtered = filtered.filter(d => d.scaleBand === input.scaleBand);
