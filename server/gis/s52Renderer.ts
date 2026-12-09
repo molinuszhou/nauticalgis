@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { renderAsync, Resvg } from "@resvg/resvg-js";
 
-export const RENDERER_VERSION = "2.1";
+export const RENDERER_VERSION = "2.2";
 import type { ChartFeature } from "../../drizzle/schema";
 import type { S52Palette, S52RenderOptions } from "../../shared/nautical";
 import { lonLatToMercator, type BBox } from "./projections";
@@ -267,14 +267,19 @@ export function renderChartSvg(req: RenderRequest): string {
   }
 
   // Draw dataset coverage sea tint inside datasetBbox so chart footprint is unmistakably crisp
+  // Only paint sea tint when the dataset actually carries base-chart depth/land features;
+  // thematic overlays (S-122 MPA, S-124 Warnings, S-111 Currents, S-104 Water Level) stay transparent.
+  const hasDepare = (byLayer.get("DEPARE")?.length ?? 0) > 0;
+  const hasLndare = (byLayer.get("LNDARE")?.length ?? 0) > 0;
+  const hasBathyg = (byLayer.get("BATHYG")?.length ?? 0) > 0;
+  const hasBaseChart = hasDepare || hasLndare || hasBathyg;
   const [dsX1, dsY1] = project(datasetBbox[0], datasetBbox[3]);
   const [dsX2, dsY2] = project(datasetBbox[2], datasetBbox[1]);
   const rx = Math.max(-4, Math.min(width + 4, dsX1));
   const ry = Math.max(-4, Math.min(height + 4, dsY1));
   const rw = Math.max(0, Math.min(width + 4, dsX2) - rx);
   const rh = Math.max(0, Math.min(height + 4, dsY2) - ry);
-  if (rw > 0 && rh > 0 && enabled.has("DEPARE")) {
-    const hasBathyg = (byLayer.get("BATHYG")?.length ?? 0) > 0;
+  if (rw > 0 && rh > 0 && enabled.has("DEPARE") && hasBaseChart) {
     parts.push(
       `<rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" fill="${pal.deepWater}" fill-opacity="${transparent ? (hasBathyg ? "0.45" : "0.86") : "1"}" stroke="${pal.contour}" stroke-opacity="0.35" stroke-width="1"/>`
     );
@@ -386,17 +391,35 @@ export function renderChartSvg(req: RenderRequest): string {
   }
 
   // 4b. S-122 MPAARE (Marine Protected Areas)
+  const placedMpaLabels: Array<[number, number]> = [];
   for (const f of byLayer.get("MPAARE") ?? []) {
     const d = polyToPath(f.geometry);
     if (d) {
       parts.push(
-        `<path d="${d}" fill="${pal.lightGreen}" fill-opacity="0.14" stroke="${pal.lightGreen}" stroke-width="1.8" stroke-dasharray="8 4"/>`
+        `<path d="${d}" fill="${pal.lightGreen}" fill-opacity="0.16" stroke="${pal.lightGreen}" stroke-width="1.6" stroke-dasharray="7 4" stroke-linejoin="round"/>`
       );
       if (options.showLabels && effectiveZoom >= 7) {
-        const [cx, cy] = project((f.minLon + f.maxLon) / 2, (f.minLat + f.maxLat) / 2);
-        if (cx > 12 && cx < width - 12 && cy > 12 && cy < height - 12) {
+        const [x1, y1] = project(f.minLon, f.maxLat);
+        const [x2, y2] = project(f.maxLon, f.minLat);
+        const polyW = Math.abs(x2 - x1);
+        const polyH = Math.abs(y2 - y1);
+        const cx = (x1 + x2) / 2;
+        const cy = (y1 + y2) / 2;
+        const overlaps = placedMpaLabels.some(
+          ([lx, ly]) => Math.abs(lx - cx) < 38 && Math.abs(ly - cy) < 16
+        );
+        if (
+          polyW >= 34 &&
+          polyH >= 18 &&
+          !overlaps &&
+          cx > 16 &&
+          cx < width - 16 &&
+          cy > 14 &&
+          cy < height - 14
+        ) {
+          placedMpaLabels.push([cx, cy]);
           parts.push(
-            `<text x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" fill="${pal.lightGreen}" font-family="Liberation Sans, sans-serif" font-size="9" font-weight="bold" text-anchor="middle">MPA</text>`
+            `<text x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" fill="${pal.lightGreen}" stroke="${pal.bg}" stroke-width="2.4" paint-order="stroke" font-family="Liberation Sans, sans-serif" font-size="9" font-weight="bold" text-anchor="middle">MPA</text>`
           );
         }
       }
@@ -435,11 +458,16 @@ export function renderChartSvg(req: RenderRequest): string {
   }
 
   // 4d. S-111 CURRNT (Surface Current Velocity Arrows)
+  const occupiedCurrentCells = new Set<string>();
   for (const f of byLayer.get("CURRNT") ?? []) {
     if (f.geometry.type !== "Point") continue;
     const [lon, lat] = f.geometry.coordinates as [number, number];
     const [px, py] = project(lon, lat);
     if (px < -18 || px > width + 18 || py < -18 || py > height + 18) continue;
+    // Thin dense current grids cleanly in screen space (~20px cell) so arrows stay legible at low zooms
+    const cellKey = `${Math.floor(px / 20)}:${Math.floor(py / 20)}`;
+    if (occupiedCurrentCells.has(cellKey)) continue;
+    occupiedCurrentCells.add(cellKey);
     const speed = Number(f.properties.SPEED ?? 1.2);
     const dir = Number(f.properties.DIRECTION ?? 90);
     const arrowLen = Math.min(20, Math.max(9, 8 + speed * 3.5));

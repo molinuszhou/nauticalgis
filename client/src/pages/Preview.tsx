@@ -32,7 +32,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 type PreviewProtocol = "WMS" | "WMTS" | "XYZ" | "TMS";
-type BaseMapKind = "carto-dark" | "osm" | "none";
+type BaseMapKind = "esri-ocean" | "esri-dark" | "esri-imagery" | "osm" | "none";
 
 interface FeatureInfoResponse {
   queryPoint: { lon: number; lat: number };
@@ -56,7 +56,7 @@ export default function Preview() {
 
   const [selectedCode, setSelectedCode] = useState<string>(initialSlug);
   const [protocol, setProtocol] = useState<PreviewProtocol>("WMS");
-  const [baseMap, setBaseMap] = useState<BaseMapKind>("carto-dark");
+  const [baseMap, setBaseMap] = useState<BaseMapKind>("esri-ocean");
   const [opacity, setOpacity] = useState(0.92);
   const [palette, setPalette] = useState<S52Palette>("day");
   const [safetyContour, setSafetyContour] = useState(10);
@@ -98,7 +98,7 @@ export default function Preview() {
   // Leaflet refs
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const baseLayerRef = useRef<L.TileLayer | null>(null);
+  const baseLayerRef = useRef<L.Layer | null>(null);
   const primaryLayerRef = useRef<L.TileLayer | null>(null);
   const rightLayerRef = useRef<L.TileLayer | null>(null);
   const wfsLayerRef = useRef<L.GeoJSON | null>(null);
@@ -226,24 +226,64 @@ export default function Preview() {
       map.removeLayer(baseLayerRef.current);
       baseLayerRef.current = null;
     }
-    if (baseMap === "carto-dark") {
-      baseLayerRef.current = L.tileLayer(
-        "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
+    if (baseMap === "esri-ocean") {
+      const oceanBase = L.tileLayer(
+        "https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}",
         {
-          attribution: "&copy; OpenStreetMap &copy; CARTO",
+          attribution: "Tiles &copy; Esri &mdash; GEBCO, NOAA, Garmin, NGS",
           maxZoom: 19,
+          maxNativeZoom: 13,
+          zIndex: 1,
+        }
+      );
+      const oceanRef = L.tileLayer(
+        "https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Reference/MapServer/tile/{z}/{y}/{x}",
+        {
+          maxZoom: 19,
+          maxNativeZoom: 13,
+          zIndex: 2,
+        }
+      );
+      baseLayerRef.current = L.layerGroup([oceanBase, oceanRef]).addTo(map);
+    } else if (baseMap === "esri-dark") {
+      const darkBase = L.tileLayer(
+        "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        {
+          attribution: "Tiles &copy; Esri &mdash; Esri, HERE, Garmin, OpenStreetMap",
+          maxZoom: 19,
+          maxNativeZoom: 16,
+          zIndex: 1,
+        }
+      );
+      const darkRef = L.tileLayer(
+        "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}",
+        {
+          maxZoom: 19,
+          maxNativeZoom: 16,
+          zIndex: 2,
+        }
+      );
+      baseLayerRef.current = L.layerGroup([darkBase, darkRef]).addTo(map);
+    } else if (baseMap === "esri-imagery") {
+      const imagery = L.tileLayer(
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        {
+          attribution: "Tiles &copy; Esri &mdash; Maxar, Earthstar Geographics",
+          maxZoom: 19,
+          zIndex: 1,
         }
       ).addTo(map);
-      baseLayerRef.current.setZIndex(1);
+      baseLayerRef.current = imagery;
     } else if (baseMap === "osm") {
-      baseLayerRef.current = L.tileLayer(
+      const osm = L.tileLayer(
         "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
         {
           attribution: "&copy; OpenStreetMap contributors",
           maxZoom: 19,
+          zIndex: 1,
         }
       ).addTo(map);
-      baseLayerRef.current.setZIndex(1);
+      baseLayerRef.current = osm;
     }
   }, [baseMap]);
 
@@ -810,7 +850,9 @@ export default function Preview() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="carto-dark">Carto Dark 暗色底图</SelectItem>
+              <SelectItem value="esri-ocean">ESRI 全球海洋水深底图（免 Key）</SelectItem>
+              <SelectItem value="esri-dark">ESRI 暗灰海图底图（免 Key）</SelectItem>
+              <SelectItem value="esri-imagery">ESRI 卫星海图影像（免 Key）</SelectItem>
               <SelectItem value="osm">OpenStreetMap 标准底图</SelectItem>
               <SelectItem value="none">纯海图视图（无底图）</SelectItem>
             </SelectContent>
