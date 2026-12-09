@@ -39,21 +39,13 @@ const NAV_ITEMS: NavItem[] = [
 
 function BrandMark() {
   return (
-    <svg
-      width="34"
-      height="34"
-      viewBox="0 0 36 36"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className="shrink-0"
-      aria-hidden="true"
-    >
-      <rect width="36" height="36" rx="9" fill="#0d2238" stroke="#1e446d" strokeWidth="1.2" />
-      <circle cx="18" cy="18" r="11.5" stroke="#0ea5e9" strokeWidth="1.2" strokeDasharray="3 2.5" opacity="0.65" />
-      <path d="M18 6.5L21.2 15.8L29.5 18L21.2 20.2L18 29.5L14.8 20.2L6.5 18L14.8 15.8L18 6.5Z" fill="#0ea5e9" fillOpacity="0.18" stroke="#22d3ee" strokeWidth="1.4" strokeLinejoin="round" />
-      <circle cx="18" cy="18" r="2.6" fill="#22d3ee" />
-      <path d="M18 6.5L20 14.5H16L18 6.5Z" fill="#f59e0b" />
-    </svg>
+    <img
+      src="/logo-mark.png"
+      alt="Nautical Chart Hub"
+      width={36}
+      height={36}
+      className="w-9 h-9 shrink-0 object-contain drop-shadow-[0_0_8px_rgba(56,189,248,0.28)]"
+    />
   );
 }
 
@@ -157,14 +149,11 @@ export function AppShell({
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <span className="font-bold text-sm tracking-tight text-foreground">
-                ChartPub 海图云枢
-              </span>
-              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">
-                PRO
+                Nautical Chart Hub
               </span>
             </div>
             <p className="text-[11px] text-muted-foreground truncate">
-              IHO S-100 / S-57 WebGIS 平台
+              ENC · S-100 · WebGIS 发布平台
             </p>
           </div>
         </div>
@@ -251,7 +240,7 @@ export function AppShell({
             <div className="h-14 px-4 flex items-center justify-between border-b border-sidebar-border">
               <div className="flex items-center gap-2.5">
                 <BrandMark />
-                <span className="font-bold text-sm">ChartPub 海图云枢</span>
+                <span className="font-bold text-sm">Nautical Chart Hub</span>
               </div>
               <button
                 type="button"
@@ -409,7 +398,7 @@ export function AppShell({
                 <BrandMark />
                 <div>
                   <h2 className="text-sm font-semibold text-foreground">管理员登录</h2>
-                  <p className="text-[11px] text-muted-foreground">ChartPub 自托管控制台</p>
+                  <p className="text-[11px] text-muted-foreground">Nautical Chart Hub 控制台</p>
                 </div>
               </div>
               <button

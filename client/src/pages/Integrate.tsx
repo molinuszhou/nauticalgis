@@ -185,7 +185,7 @@ const encWms = L.tileLayer.wms("${wmsBase}", {
 const encXyz = L.tileLayer("${xyzUrl}", {
   minZoom: ${activeService?.minZoom ?? 6},
   maxZoom: ${activeService?.maxZoom ?? 16},
-  attribution: "ChartPub ENC",
+  attribution: "Nautical Chart Hub ENC",
 });`,
 
       openlayers: `import Map from "ol/Map";
@@ -282,7 +282,7 @@ const wmsProvider = new Cesium.WebMapServiceImageryProvider({
 
 1. 接入标准 WMS / WMTS 服务：
    - 打开 QGIS -> 数据源管理器 -> WMS/WMTS -> 新建连接
-   - 名称：ChartPub - ${activeService?.title ?? code}
+   - 名称：Nautical Chart Hub - ${activeService?.title ?? code}
    - URL (WMS)：${withKey(`${origin}/api/gis/wms/${code}?SERVICE=WMS&REQUEST=GetCapabilities`)}
    - URL (WMTS)：${withKey(`${origin}/api/gis/wmts/${code}?SERVICE=WMTS&REQUEST=GetCapabilities`)}
    - 点击「连接」后即可勾选全图层或单个 S-57 物标子图层（DEPARE / LIGHTS / BOYLAT / SOUNDG 等）直接加载并支持点选查询！
