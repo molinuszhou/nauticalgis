@@ -22,12 +22,18 @@ import {
 import {
   enumerateTilesForBbox,
   lonLatToMercator,
+  lonLatToUtm,
   mercatorToLonLat,
+  parseUtmEpsg,
   parseWmsBboxTo4326,
+  projectFromWgs84,
+  projectToWgs84,
   queryFeaturesAtPoint,
   tileXYZToBbox4326,
   tmsYToXyzY,
+  utmToLonLat,
 } from "./gis/projections";
+import { decodeGeoTiff, renderGeoTiffBufferToPng } from "./gis/geotiffRenderer";
 import {
   formatLightCharacteristic,
   renderChartPng,
@@ -847,5 +853,230 @@ describe("IHO S-100 Multi-Encoding Support (HDF5, GML, Exchange Set ZIP)", () =>
     expect(parsedZip.s100Meta?.encoding).toBe("EXCHANGE_SET");
     expect(parsedZip.s100Meta?.exchangeCatalogueId).toBe("S100_EX_UNIT_2026");
     expect(parsedZip.features).toHaveLength(1);
+  });
+});
+
+describe("WGS84 UTM Reprojection & Real GeoTIFF Raster Tile Rendering", () => {
+  it("round-trips WGS84 <-> UTM accurately across northern and southern hemispheres", () => {
+    expect(parseUtmEpsg("EPSG:32632")).toEqual({ zone: 32, northern: true });
+    expect(parseUtmEpsg("32608")).toEqual({ zone: 8, northern: true });
+    expect(parseUtmEpsg("EPSG:32756")).toEqual({ zone: 56, northern: false });
+    expect(parseUtmEpsg("EPSG:4326")).toBeNull();
+
+    const samples: Array<{ name: string; lon: number; lat: number; crs: string; zone: number; north: boolean }> = [
+      { name: "Baltic/Rostock", lon: 12.1, lat: 54.18, crs: "EPSG:32632", zone: 32, north: true },
+      { name: "Alaska", lon: -134.4, lat: 58.3, crs: "EPSG:32608", zone: 8, north: true },
+      { name: "Sydney", lon: 151.21, lat: -33.87, crs: "EPSG:32756", zone: 56, north: false },
+    ];
+
+    for (const s of samples) {
+      const [e, n] = lonLatToUtm(s.lon, s.lat, s.zone, s.north);
+      const [lon, lat] = utmToLonLat(e, n, s.zone, s.north);
+      expect(lon).toBeCloseTo(s.lon, 5);
+      expect(lat).toBeCloseTo(s.lat, 5);
+
+      const fwd = projectFromWgs84(s.lon, s.lat, s.crs)!;
+      const inv = projectToWgs84(fwd[0], fwd[1], s.crs)!;
+      expect(inv[0]).toBeCloseTo(s.lon, 5);
+      expect(inv[1]).toBeCloseTo(s.lat, 5);
+    }
+  });
+
+  it("reprojects UTM S-102 (EPSG:32632) and S-104 (EPSG:32608) HDF5 grids cleanly to WGS84", async () => {
+    const mod = await h5wasm.ready;
+
+    // 1. S-102 Baltic Sea in UTM Zone 32N
+    const [w32, s32] = lonLatToUtm(11.95, 54.15, 32, true);
+    const [e32, n32] = lonLatToUtm(12.25, 54.35, 32, true);
+    const vp1 = `/test_utm_s102_${Date.now()}.h5`;
+    const f1 = new h5wasm.File(vp1, "w");
+    f1.create_attribute("productSpecification", "INT.IHO.S-102.2.2");
+    f1.create_attribute("horizontalCRS", 32632);
+    f1.create_attribute("westBoundLongitude", w32);
+    f1.create_attribute("eastBoundLongitude", e32);
+    f1.create_attribute("southBoundLatitude", s32);
+    f1.create_attribute("northBoundLatitude", n32);
+    f1.create_group("BathymetryCoverage").create_group("Group_001").create_dataset({
+      name: "values",
+      data: new Float32Array([-0.8, 6.2, 12.5, 18.0]),
+      shape: [2, 2],
+    });
+    f1.close();
+    const s102Bytes = Buffer.from(mod.FS.readFile(vp1));
+    mod.FS.unlink(vp1);
+
+    const parsed102 = await parseS100Hdf5Buffer(s102Bytes, "102DE00UTM32.h5");
+    expect(parsed102.format).toBe("S-102");
+    expect(parsed102.crs).toBe("EPSG:4326");
+    expect(parsed102.s100Meta?.horizontalDatum).toBe("EPSG:32632");
+    expect(parsed102.bbox[0]).toBeCloseTo(11.95, 1);
+    expect(parsed102.bbox[2]).toBeCloseTo(12.25, 1);
+    expect(parsed102.bbox[1]).toBeCloseTo(54.15, 1);
+    expect(parsed102.bbox[3]).toBeCloseTo(54.35, 1);
+    const png102 = await renderChartPngAsync({
+      bbox4326: parsed102.bbox,
+      width: 256,
+      height: 256,
+      crs: "EPSG:3857",
+      transparent: true,
+      datasetBbox: parsed102.bbox,
+      features: parsed102.features.map((ft, i) => ({ id: i + 1, datasetId: 10, ...ft })),
+      options: {
+        palette: "day",
+        safetyContour: 10,
+        shallowContour: 5,
+        deepContour: 20,
+        showSoundings: true,
+        showLabels: true,
+        showGrid: false,
+        enabledLayers: ALL_S57_LAYER_CODES,
+      },
+      zoomHint: 11,
+    });
+    expect(png102[0]).toBe(0x89);
+    expect(png102.length).toBeGreaterThan(300);
+
+    // 2. S-104 Alaska in UTM Zone 8N
+    const [w8, s8] = lonLatToUtm(-134.5, 58.2, 8, true);
+    const [e8, n8] = lonLatToUtm(-134.2, 58.4, 8, true);
+    const vp2 = `/test_utm_s104_${Date.now()}.h5`;
+    const f2 = new h5wasm.File(vp2, "w");
+    f2.create_attribute("productSpecification", "INT.IHO.S-104.1.1");
+    f2.create_attribute("horizontalCRS", 32608);
+    f2.create_attribute("westBoundLongitude", w8);
+    f2.create_attribute("eastBoundLongitude", e8);
+    f2.create_attribute("southBoundLatitude", s8);
+    f2.create_attribute("northBoundLatitude", n8);
+    f2.create_group("WaterLevel").create_group("Group_001").create_dataset({
+      name: "values",
+      data: new Float32Array([0.4, 1.2, 1.8, -9999]),
+      shape: [2, 2],
+    });
+    f2.close();
+    const s104Bytes = Buffer.from(mod.FS.readFile(vp2));
+    mod.FS.unlink(vp2);
+
+    const parsed104 = await parseS100Hdf5Buffer(s104Bytes, "104US00UTM08.h5");
+    expect(parsed104.format).toBe("S-104");
+    expect(parsed104.s100Meta?.horizontalDatum).toBe("EPSG:32608");
+    expect(parsed104.layerSummary.WTRLVL).toBe(3);
+    expect(parsed104.bbox[0]).toBeCloseTo(-134.5, 1);
+    expect(parsed104.bbox[1]).toBeCloseTo(58.2, 1);
+  });
+
+  it("decodes real EMODnet Baltic GeoTIFF (Big-Endian RGBA) and synthetic Float32 bathymetry DEM to PNGs", () => {
+    // 1. Real EMODnet sample
+    const tiffPath = path.resolve(process.cwd(), "test-data/EMODnet_Baltic_Bathymetry_WGS84.tif");
+    const tiffBuf = fs.readFileSync(tiffPath);
+    const meta = parseGeoTiffBuffer(tiffBuf, "EMODnet_Baltic_Bathymetry_WGS84.tif");
+    const decoded = decodeGeoTiff(tiffBuf);
+    expect(decoded.width).toBe(512);
+    expect(decoded.height).toBe(320);
+
+    for (const crs of ["EPSG:3857", "EPSG:4326"] as const) {
+      for (const palette of ["day", "night"] as const) {
+        const png = renderGeoTiffBufferToPng(tiffBuf, {
+          bbox4326: meta.bbox,
+          width: 256,
+          height: 160,
+          crs,
+          transparent: true,
+          options: {
+            palette,
+            safetyContour: 10,
+            shallowContour: 5,
+            deepContour: 20,
+            showSoundings: true,
+            showLabels: true,
+            showGrid: false,
+            enabledLayers: ALL_S57_LAYER_CODES,
+          },
+        });
+        expect(png[0]).toBe(0x89);
+        expect(png[1]).toBe(0x50);
+        expect(png.length).toBeGreaterThan(1000);
+      }
+    }
+
+    // 2. Synthetic UTM Zone 32N Float32 bathymetry GeoTIFF
+    const [originX, originY] = lonLatToUtm(12.0, 54.3, 32, true);
+    const w = 4;
+    const h = 4;
+    const ifdOff = 8;
+    const tc = 11;
+    const dOff = ifdOff + 2 + tc * 12 + 4;
+    const sOff = dOff;
+    const tOff = sOff + 24;
+    const gOff = tOff + 48;
+    const pxOff = gOff + 16;
+    const demBuf = Buffer.alloc(pxOff + w * h * 4);
+    demBuf.write("II", 0, "ascii");
+    demBuf.writeUInt16LE(42, 2);
+    demBuf.writeUInt32LE(ifdOff, 4);
+    let q = ifdOff;
+    demBuf.writeUInt16LE(tc, q);
+    q += 2;
+    const wt = (tag: number, type: number, count: number, val: number) => {
+      demBuf.writeUInt16LE(tag, q);
+      demBuf.writeUInt16LE(type, q + 2);
+      demBuf.writeUInt32LE(count, q + 4);
+      demBuf.writeUInt32LE(val, q + 8);
+      q += 12;
+    };
+    wt(256, 4, 1, w);
+    wt(257, 4, 1, h);
+    wt(258, 3, 1, 32);
+    wt(259, 3, 1, 1);
+    wt(262, 3, 1, 1);
+    wt(273, 4, 1, pxOff);
+    wt(278, 4, 1, h);
+    wt(339, 3, 1, 3);
+    wt(33550, 12, 3, sOff);
+    wt(33922, 12, 6, tOff);
+    wt(34735, 3, 8, gOff);
+    demBuf.writeUInt32LE(0, q);
+    // ModelPixelScale: 2000m x 2000m
+    demBuf.writeDoubleLE(2000, sOff);
+    demBuf.writeDoubleLE(2000, sOff + 8);
+    demBuf.writeDoubleLE(0, sOff + 16);
+    // Tiepoint: (0,0) -> (originX, originY)
+    demBuf.writeDoubleLE(originX, tOff + 24);
+    demBuf.writeDoubleLE(originY, tOff + 32);
+    // GeoKeyDirectory: ProjectedCRS = 32632
+    demBuf.writeUInt16LE(1, gOff);
+    demBuf.writeUInt16LE(1, gOff + 2);
+    demBuf.writeUInt16LE(0, gOff + 4);
+    demBuf.writeUInt16LE(1, gOff + 6);
+    demBuf.writeUInt16LE(3072, gOff + 8);
+    demBuf.writeUInt16LE(0, gOff + 10);
+    demBuf.writeUInt16LE(1, gOff + 12);
+    demBuf.writeUInt16LE(32632, gOff + 14);
+    const depths = [-1.5, 2, 4, 6, 8, 10, 12, 15, 18, 22, 25, 30, 35, 40, 45, 50];
+    depths.forEach((v, idx) => demBuf.writeFloatLE(v, pxOff + idx * 4));
+
+    const utmMeta = parseGeoTiffBuffer(demBuf, "baltic_utm32.tif");
+    expect(utmMeta.crs).toBe("EPSG:32632");
+    expect(utmMeta.bbox[0]).toBeCloseTo(12.0, 1);
+    expect(utmMeta.bbox[3]).toBeCloseTo(54.3, 1);
+
+    const utmPng = renderGeoTiffBufferToPng(demBuf, {
+      bbox4326: utmMeta.bbox,
+      width: 128,
+      height: 128,
+      crs: "EPSG:3857",
+      transparent: true,
+      options: {
+        palette: "day",
+        safetyContour: 10,
+        shallowContour: 5,
+        deepContour: 20,
+        showSoundings: true,
+        showLabels: true,
+        showGrid: false,
+        enabledLayers: ALL_S57_LAYER_CODES,
+      },
+    });
+    expect(utmPng[0]).toBe(0x89);
+    expect(utmPng.length).toBeGreaterThan(200);
   });
 });

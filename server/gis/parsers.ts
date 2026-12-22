@@ -6,7 +6,8 @@ import initSqlJs, { type Database } from "sql.js";
 import type { ChartFormat, S100CatalogMetadata, ScaleBand } from "../../shared/nautical";
 import {
   computeGeometryBbox,
-  mercatorToLonLat,
+  parseUtmEpsg,
+  projectToWgs84,
   tileXYZToBbox4326,
   tmsYToXyzY,
   type BBox,
@@ -564,27 +565,40 @@ export function parseGeoTiffBuffer(
 
   const looksLikeMeters =
     crs === "EPSG:3857" ||
+    parseUtmEpsg(crs) !== null ||
     Math.abs(rawMinX) > 180 ||
     Math.abs(rawMaxX) > 180 ||
     Math.abs(rawMinY) > 90 ||
     Math.abs(rawMaxY) > 90;
 
   if (looksLikeMeters) {
-    if (crs !== "EPSG:3857" && crs !== "EPSG:4326") {
+    const isUtm = parseUtmEpsg(crs) !== null;
+    const effectiveCrs = isUtm ? crs : "EPSG:3857";
+    if (!isUtm && crs !== "EPSG:3857" && crs !== "EPSG:4326") {
       throw new Error(
-        `GeoTIFF "${filename}" 使用未支持的投影坐标系 ${crs}，请先重投影为 EPSG:4326 或 EPSG:3857`
+        `GeoTIFF "${filename}" 使用未支持的投影坐标系 ${crs}，请先重投影为 EPSG:4326、EPSG:3857 或 WGS84 UTM`
       );
     }
-    const [lon1, lat1] = mercatorToLonLat(rawMinX, rawMinY);
-    const [lon2, lat2] = mercatorToLonLat(rawMaxX, rawMaxY);
+    const corners = [
+      [rawMinX, rawMinY],
+      [rawMaxX, rawMinY],
+      [rawMaxX, rawMaxY],
+      [rawMinX, rawMaxY],
+    ].map(([cx, cy]) => {
+      const pt = projectToWgs84(cx, cy, effectiveCrs);
+      if (!pt) {
+        throw new Error(`GeoTIFF "${filename}" 无法重投影坐标系 ${effectiveCrs}`);
+      }
+      return pt;
+    });
     bbox = [
-      Math.min(lon1, lon2),
-      Math.min(lat1, lat2),
-      Math.max(lon1, lon2),
-      Math.max(lat1, lat2),
+      Math.min(...corners.map(c => c[0])),
+      Math.min(...corners.map(c => c[1])),
+      Math.max(...corners.map(c => c[0])),
+      Math.max(...corners.map(c => c[1])),
     ];
-    crs = "EPSG:3857";
-    notes.push(`已将 EPSG:3857 投影范围转换为 WGS84: [${bbox.map(n => n.toFixed(4)).join(", ")}]`);
+    crs = effectiveCrs;
+    notes.push(`已将 ${effectiveCrs} 投影范围转换为 WGS84: [${bbox.map(n => n.toFixed(4)).join(", ")}]`);
   } else {
     bbox = [
       Math.min(rawMinX, rawMaxX),
@@ -594,6 +608,7 @@ export function parseGeoTiffBuffer(
     ];
     notes.push(`提取 ModelTiepoint/PixelScale 地理范围: [${bbox.map(n => n.toFixed(4)).join(", ")}]`);
   }
+  notes.push("已启用真实 GeoTIFF 像素解码渲染（支持 RGB/RGBA/Palette/单波段水深 DEM 切片出图）");
 
   if (!isValidWgs84Bbox(bbox)) {
     throw new Error(`GeoTIFF "${filename}" 解析出的地理范围越界或无效: [${bbox.join(", ")}]`);

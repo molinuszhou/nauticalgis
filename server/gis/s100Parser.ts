@@ -12,7 +12,7 @@ import {
   type ParsedDatasetResult,
   type ParsedFeatureInput,
 } from "./parsers";
-import { computeGeometryBbox, type BBox } from "./projections";
+import { computeGeometryBbox, parseUtmEpsg, projectToWgs84, type BBox } from "./projections";
 
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
@@ -335,10 +335,10 @@ export async function parseS100Hdf5Buffer(
       east: Number(readAttrValue(rootAttrs, "eastBoundLongitude", "east_bound_longitude")),
       south: Number(readAttrValue(rootAttrs, "southBoundLatitude", "south_bound_latitude")),
       north: Number(readAttrValue(rootAttrs, "northBoundLatitude", "north_bound_latitude")),
-      originLon: Number(readAttrValue(rootAttrs, "gridOriginLongitude")),
-      originLat: Number(readAttrValue(rootAttrs, "gridOriginLatitude")),
-      spacingLon: Number(readAttrValue(rootAttrs, "gridSpacingLongitudinal")),
-      spacingLat: Number(readAttrValue(rootAttrs, "gridSpacingLatitudinal")),
+      originLon: Number(readAttrValue(rootAttrs, "gridOriginLongitude", "gridOriginX")),
+      originLat: Number(readAttrValue(rootAttrs, "gridOriginLatitude", "gridOriginY")),
+      spacingLon: Number(readAttrValue(rootAttrs, "gridSpacingLongitudinal", "gridSpacingX")),
+      spacingLat: Number(readAttrValue(rootAttrs, "gridSpacingLatitudinal", "gridSpacingY")),
       fillValue: (() => {
         const fv = Number(readAttrValue(rootAttrs, "fillValue", "_FillValue", "nodata"));
         return Number.isFinite(fv) ? fv : null;
@@ -379,10 +379,10 @@ export async function parseS100Hdf5Buffer(
     ): Hdf5GroupContext => {
       if (!attrs) return parent;
       const next = { ...parent };
-      const gLon = Number(readAttrValue(attrs, "gridOriginLongitude"));
-      const gLat = Number(readAttrValue(attrs, "gridOriginLatitude"));
-      const sLon = Number(readAttrValue(attrs, "gridSpacingLongitudinal"));
-      const sLat = Number(readAttrValue(attrs, "gridSpacingLatitudinal"));
+      const gLon = Number(readAttrValue(attrs, "gridOriginLongitude", "gridOriginX"));
+      const gLat = Number(readAttrValue(attrs, "gridOriginLatitude", "gridOriginY"));
+      const sLon = Number(readAttrValue(attrs, "gridSpacingLongitudinal", "gridSpacingX"));
+      const sLat = Number(readAttrValue(attrs, "gridSpacingLatitudinal", "gridSpacingY"));
       const fv = Number(readAttrValue(attrs, "fillValue", "_FillValue", "nodata"));
       const w = Number(readAttrValue(attrs, "westBoundLongitude"));
       const e = Number(readAttrValue(attrs, "eastBoundLongitude"));
@@ -492,15 +492,60 @@ export async function parseS100Hdf5Buffer(
       }
     }
 
-    const bbox: BBox = [
+    const sourceBbox: BBox = [
       Math.min(west, east),
       Math.min(south, north),
       Math.max(west, east),
       Math.max(south, north),
     ];
 
+    const crsNorm = crs.trim().toUpperCase();
+    const isProjectedCrs =
+      crsNorm === "EPSG:3857" ||
+      crsNorm === "EPSG:900913" ||
+      parseUtmEpsg(crsNorm) !== null;
+
+    const toWgs84 = (x: number, y: number): [number, number] => {
+      if (!isProjectedCrs) return [x, y];
+      const pt = projectToWgs84(x, y, crs);
+      if (!pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) {
+        throw new Error(`HDF5 文件 "${filename}" 无法将投影坐标系 ${crs} 的坐标 (${x}, ${y}) 重投影至 WGS84`);
+      }
+      return pt;
+    };
+
+    const reprojectPolyRing = (
+      x0: number,
+      y0: number,
+      x1: number,
+      y1: number
+    ): { ring: number[][]; minLon: number; minLat: number; maxLon: number; maxLat: number } => {
+      const bl = toWgs84(x0, y0);
+      const br = toWgs84(x1, y0);
+      const tr = toWgs84(x1, y1);
+      const tl = toWgs84(x0, y1);
+      const ring = [bl, br, tr, tl, bl];
+      return {
+        ring,
+        minLon: Math.min(bl[0], br[0], tr[0], tl[0]),
+        minLat: Math.min(bl[1], br[1], tr[1], tl[1]),
+        maxLon: Math.max(bl[0], br[0], tr[0], tl[0]),
+        maxLat: Math.max(bl[1], br[1], tr[1], tl[1]),
+      };
+    };
+
+    let bbox: BBox;
+    if (isProjectedCrs) {
+      const proj = reprojectPolyRing(sourceBbox[0], sourceBbox[1], sourceBbox[2], sourceBbox[3]);
+      bbox = [proj.minLon, proj.minLat, proj.maxLon, proj.maxLat];
+    } else {
+      bbox = sourceBbox;
+    }
+
     if (!isValidWgs84Bbox(bbox)) {
-      throw new Error(`HDF5 文件 "${filename}" 地理边界超出有效 WGS84 范围: [${bbox.join(", ")}]`);
+      throw new Error(
+        `HDF5 文件 "${filename}" 地理边界超出有效 WGS84 范围: [${bbox.join(", ")}] (源坐标系: ${crs})`
+      );
     }
 
     const features: ParsedFeatureInput[] = [];
@@ -516,21 +561,21 @@ export async function parseS100Hdf5Buffer(
       const stepR = Math.max(1, Math.ceil(gridRows / targetRows));
       const stepC = Math.max(1, Math.ceil(gridCols / targetCols));
 
-      // Compute exact node/cell coordinates
+      // Compute exact node/cell coordinates in source CRS (degrees for 4326, meters for UTM/3857)
       const nodeLon = (c: number) =>
         hasOriginSpacing
           ? gridCtx.originLon + c * gridCtx.spacingLon
-          : bbox[0] + ((c + 0.5) / gridCols) * (bbox[2] - bbox[0]);
+          : sourceBbox[0] + ((c + 0.5) / gridCols) * (sourceBbox[2] - sourceBbox[0]);
       const nodeLat = (r: number) =>
         hasOriginSpacing
           ? gridCtx.originLat + r * gridCtx.spacingLat
-          : bbox[1] + ((r + 0.5) / gridRows) * (bbox[3] - bbox[1]);
+          : sourceBbox[1] + ((r + 0.5) / gridRows) * (sourceBbox[3] - sourceBbox[1]);
       const dxCell = hasOriginSpacing
         ? gridCtx.spacingLon
-        : (bbox[2] - bbox[0]) / gridCols;
+        : (sourceBbox[2] - sourceBbox[0]) / gridCols;
       const dyCell = hasOriginSpacing
         ? gridCtx.spacingLat
-        : (bbox[3] - bbox[1]) / gridRows;
+        : (sourceBbox[3] - sourceBbox[1]) / gridRows;
 
       let idx = 0;
       for (let r0 = 0; r0 < gridRows; r0 += stepR) {
@@ -580,12 +625,12 @@ export async function parseS100Hdf5Buffer(
           const val = format === "S-104" ? sumVal / validCount : (selectedVal as number);
           const sec = format === "S-104" ? sumSec / validCount : selectedSec;
 
-          const x0 = Math.max(bbox[0], nodeLon(c0) - dxCell / 2);
-          const x1 = Math.min(bbox[2], nodeLon(cEnd - 1) + dxCell / 2);
-          const y0 = Math.max(bbox[1], nodeLat(r0) - dyCell / 2);
-          const y1 = Math.min(bbox[3], nodeLat(rEnd - 1) + dyCell / 2);
-          const cx = (x0 + x1) / 2;
-          const cy = (y0 + y1) / 2;
+          const x0 = Math.max(sourceBbox[0], nodeLon(c0) - dxCell / 2);
+          const x1 = Math.min(sourceBbox[2], nodeLon(cEnd - 1) + dxCell / 2);
+          const y0 = Math.max(sourceBbox[1], nodeLat(r0) - dyCell / 2);
+          const y1 = Math.min(sourceBbox[3], nodeLat(rEnd - 1) + dyCell / 2);
+          const poly = reprojectPolyRing(x0, y0, x1, y1);
+          const [cx, cy] = toWgs84((x0 + x1) / 2, (y0 + y1) / 2);
           idx++;
 
           if (format === "S-111") {
@@ -611,19 +656,12 @@ export async function parseS100Hdf5Buffer(
             });
           } else if (format === "S-104") {
             const tideM = Number(val.toFixed(2));
-            const ring = [
-              [x0, y0],
-              [x1, y0],
-              [x1, y1],
-              [x0, y1],
-              [x0, y0],
-            ];
             addFeature({
               layerCode: "WTRLVL",
               featureUid: `S104_WL_${idx}`,
               name: `水位 ${tideM >= 0 ? "+" : ""}${tideM}m`,
               geometryType: "Polygon",
-              geometry: { type: "Polygon", coordinates: [ring] },
+              geometry: { type: "Polygon", coordinates: [poly.ring] },
               properties: {
                 OBJL: "WTRLVL",
                 PRODUCT: "S-104",
@@ -631,21 +669,14 @@ export async function parseS100Hdf5Buffer(
                 TREND: typeof sec === "number" && Number.isFinite(sec) ? Number(sec.toFixed(2)) : 0,
                 VDATUM: verticalDatum,
               },
-              minLon: x0,
-              minLat: y0,
-              maxLon: x1,
-              maxLat: y1,
+              minLon: poly.minLon,
+              minLat: poly.minLat,
+              maxLon: poly.maxLon,
+              maxLat: poly.maxLat,
             });
           } else {
             // S-102 Bathymetric Surface: PRESERVE negative depth as drying height!
             const depthM = Number(val.toFixed(2));
-            const ring = [
-              [x0, y0],
-              [x1, y0],
-              [x1, y1],
-              [x0, y1],
-              [x0, y0],
-            ];
             const unc =
               typeof sec === "number" && Number.isFinite(sec)
                 ? Number(Math.abs(sec).toFixed(2))
@@ -655,7 +686,7 @@ export async function parseS100Hdf5Buffer(
               featureUid: `S102_CELL_${idx}`,
               name: depthM < 0 ? `干出高 ${Math.abs(depthM)}m` : `水深 ${depthM}m`,
               geometryType: "Polygon",
-              geometry: { type: "Polygon", coordinates: [ring] },
+              geometry: { type: "Polygon", coordinates: [poly.ring] },
               properties: {
                 OBJL: "BATHYG",
                 PRODUCT: "S-102",
@@ -663,10 +694,10 @@ export async function parseS100Hdf5Buffer(
                 ...(unc !== undefined ? { UNCERTAINTY: unc } : {}),
                 VDATUM: verticalDatum,
               },
-              minLon: x0,
-              minLat: y0,
-              maxLon: x1,
-              maxLat: y1,
+              minLon: poly.minLon,
+              minLat: poly.minLat,
+              maxLon: poly.maxLon,
+              maxLat: poly.maxLat,
             });
             if ((Math.floor(r0 / stepR) + Math.floor(c0 / stepC)) % 2 === 0 || depthM < 0) {
               addFeature({
@@ -710,20 +741,32 @@ export async function parseS100Hdf5Buffer(
           ? {
               rows: gridRows,
               cols: gridCols,
-              resolutionDeg: Number.isFinite(gridCtx.spacingLon) ? gridCtx.spacingLon : undefined,
+              resolutionDeg:
+                !isProjectedCrs && Number.isFinite(gridCtx.spacingLon)
+                  ? gridCtx.spacingLon
+                  : undefined,
             }
           : undefined,
       datasetFiles: [filename],
     };
 
+    const parsedNotes = [
+      `成功读取 HDF5 二进制文件：识别规范 ${format}`,
+      `提取格网数据集 ${foundDatasetPath}（${gridRows} × ${gridCols}）→ 生成 ${features.length} 个渲染要素`,
+      `源坐标系 ${crs} · 垂直基准 ${verticalDatum}`,
+    ];
+    if (isProjectedCrs) {
+      parsedNotes.push(`检测到投影坐标系 ${crs}，已自动重投影为 WGS84 (EPSG:4326)`);
+    }
+
     return {
       code,
       name: geoName || `${format} ${filename.replace(/\.[^.]+$/, "")}`,
-      description: `IHO ${format} HDF5 格网数据集（${gridRows}×${gridCols} 原始格网，垂直基准 ${verticalDatum}），采用保守最浅水深降采样并自动解析为可发布 WebGIS 图层。`,
+      description: `IHO ${format} HDF5 格网数据集（${gridRows}×${gridCols} 原始格网，源坐标系 ${crs}，垂直基准 ${verticalDatum}），采用保守最浅水深降采样并自动解析为可发布 WebGIS 图层。`,
       format,
       scaleBand: "harbour",
       compilationScale: 10000,
-      crs,
+      crs: "EPSG:4326",
       bbox,
       minZoom: 7,
       maxZoom: 18,
@@ -734,11 +777,7 @@ export async function parseS100Hdf5Buffer(
       features,
       layerSummary,
       s100Meta,
-      parsedNotes: [
-        `成功读取 HDF5 二进制文件：识别规范 ${format}`,
-        `提取格网数据集 ${foundDatasetPath}（${gridRows} × ${gridCols}）→ 生成 ${features.length} 个渲染要素`,
-        `坐标系 ${crs} · 垂直基准 ${verticalDatum}`,
-      ],
+      parsedNotes,
     };
   } finally {
     try {

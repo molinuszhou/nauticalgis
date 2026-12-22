@@ -28,6 +28,7 @@ import {
   buildWmsExceptionXml,
   buildWmtsCapabilitiesXml,
 } from "./ogcXml";
+import { renderGeoTiffFileToPng } from "./geotiffRenderer";
 import {
   parseGeoJsonBuffer,
   parseGeoTiffBuffer,
@@ -729,16 +730,30 @@ export function registerGisRoutes(app: Express) {
           return;
         }
 
-        const png = await renderChartPngAsync({
-          bbox4326,
-          width,
-          height,
-          crs,
-          transparent,
-          features: visibleFeatures,
-          datasetBbox: dsBbox,
-          options: renderOptions,
-        });
+        const geotiffPng =
+          dataset.format === "GeoTIFF" && dataset.localFilePath
+            ? renderGeoTiffFileToPng(dataset.localFilePath, {
+                bbox4326,
+                width,
+                height,
+                crs,
+                transparent,
+                options: renderOptions,
+              })
+            : null;
+
+        const png =
+          geotiffPng ??
+          (await renderChartPngAsync({
+            bbox4326,
+            width,
+            height,
+            crs,
+            transparent,
+            features: visibleFeatures,
+            datasetBbox: dsBbox,
+            options: renderOptions,
+          }));
 
         res.setHeader("Content-Type", "image/png");
         applyGisCacheHeaders(res, service, apiKeyId, 120);
@@ -1530,10 +1545,11 @@ export function registerGisRoutes(app: Express) {
           // Storage optional in local offline mode
         }
 
-        // Keep MBTiles locally using UUID filename strictly contained inside LOCAL_UPLOAD_DIR
-        if (parsed.format === "MBTiles") {
+        // Keep MBTiles and GeoTIFF locally using UUID filenames strictly contained inside LOCAL_UPLOAD_DIR
+        if (parsed.format === "MBTiles" || parsed.format === "GeoTIFF") {
           fs.mkdirSync(LOCAL_UPLOAD_DIR, { recursive: true });
-          const safeFile = `${crypto.randomUUID()}.mbtiles`;
+          const safeExt = parsed.format === "MBTiles" ? ".mbtiles" : ".tif";
+          const safeFile = `${crypto.randomUUID()}${safeExt}`;
           const candidate = path.resolve(LOCAL_UPLOAD_DIR, safeFile);
           if (!candidate.startsWith(path.resolve(LOCAL_UPLOAD_DIR) + path.sep)) {
             throw new Error("Invalid local storage path");

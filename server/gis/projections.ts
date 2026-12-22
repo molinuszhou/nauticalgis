@@ -20,6 +20,173 @@ export function mercatorToLonLat(x: number, y: number): [number, number] {
   return [lon, lat];
 }
 
+// ============================================================================
+// WGS84 UTM Forward & Inverse Transverse Mercator (USGS Snyder formulas)
+// Supports EPSG:32601-32660 (North) and EPSG:32701-32760 (South)
+// ============================================================================
+
+const WGS84_A = 6378137.0;
+const WGS84_F = 1 / 298.257223563;
+const WGS84_E2 = 2 * WGS84_F - WGS84_F * WGS84_F;
+const WGS84_EP2 = WGS84_E2 / (1 - WGS84_E2);
+const UTM_K0 = 0.9996;
+
+export function parseUtmEpsg(crs: string): { zone: number; northern: boolean } | null {
+  const norm = crs.trim().toUpperCase();
+  const m = norm.match(/^(?:EPSG:)?(326|327)(\d{2})$/);
+  if (!m) return null;
+  const zone = Number.parseInt(m[2], 10);
+  if (!Number.isInteger(zone) || zone < 1 || zone > 60) return null;
+  return { zone, northern: m[1] === "326" };
+}
+
+export function utmToLonLat(
+  easting: number,
+  northing: number,
+  zone: number,
+  northern: boolean
+): [number, number] {
+  const x = easting - 500000.0;
+  const y = northern ? northing : northing - 10000000.0;
+  const lonOrigin = ((zone - 1) * 6 - 180 + 3) * (Math.PI / 180);
+
+  const e1 = (1 - Math.sqrt(1 - WGS84_E2)) / (1 + Math.sqrt(1 - WGS84_E2));
+  const M = y / UTM_K0;
+  const mu =
+    M /
+    (WGS84_A *
+      (1 -
+        WGS84_E2 / 4 -
+        (3 * WGS84_E2 * WGS84_E2) / 64 -
+        (5 * WGS84_E2 * WGS84_E2 * WGS84_E2) / 256));
+
+  const phi1Rad =
+    mu +
+    ((3 * e1) / 2 - (27 * e1 * e1 * e1) / 32) * Math.sin(2 * mu) +
+    ((21 * e1 * e1) / 16 - (55 * e1 * e1 * e1 * e1) / 32) * Math.sin(4 * mu) +
+    ((151 * e1 * e1 * e1) / 96) * Math.sin(6 * mu) +
+    ((1097 * e1 * e1 * e1 * e1) / 512) * Math.sin(8 * mu);
+
+  const sinP = Math.sin(phi1Rad);
+  const cosP = Math.cos(phi1Rad);
+  const tanP = Math.tan(phi1Rad);
+
+  const N1 = WGS84_A / Math.sqrt(1 - WGS84_E2 * sinP * sinP);
+  const T1 = tanP * tanP;
+  const C1 = WGS84_EP2 * cosP * cosP;
+  const R1 = (WGS84_A * (1 - WGS84_E2)) / Math.pow(1 - WGS84_E2 * sinP * sinP, 1.5);
+  const D = x / (N1 * UTM_K0);
+
+  const D2 = D * D;
+  const D3 = D2 * D;
+  const D4 = D3 * D;
+  const D5 = D4 * D;
+  const D6 = D5 * D;
+
+  const latRad =
+    phi1Rad -
+    ((N1 * tanP) / R1) *
+      (D2 / 2 -
+        ((5 + 3 * T1 + 10 * C1 - 4 * C1 * C1 - 9 * WGS84_EP2) * D4) / 24 +
+        ((61 + 90 * T1 + 298 * C1 + 45 * T1 * T1 - 252 * WGS84_EP2 - 3 * C1 * C1) * D6) / 720);
+
+  const lonRad =
+    lonOrigin +
+    (D -
+      ((1 + 2 * T1 + C1) * D3) / 6 +
+      ((5 - 2 * C1 + 28 * T1 - 3 * C1 * C1 + 8 * WGS84_EP2 + 24 * T1 * T1) * D5) / 120) /
+      cosP;
+
+  return [(lonRad * 180) / Math.PI, (latRad * 180) / Math.PI];
+}
+
+export function lonLatToUtm(
+  lon: number,
+  lat: number,
+  zone: number,
+  northern: boolean
+): [number, number] {
+  const latRad = (lat * Math.PI) / 180;
+  const lonRad = (lon * Math.PI) / 180;
+  const lonOrigin = ((zone - 1) * 6 - 180 + 3) * (Math.PI / 180);
+
+  const sinP = Math.sin(latRad);
+  const cosP = Math.cos(latRad);
+  const tanP = Math.tan(latRad);
+
+  const N = WGS84_A / Math.sqrt(1 - WGS84_E2 * sinP * sinP);
+  const T = tanP * tanP;
+  const C = WGS84_EP2 * cosP * cosP;
+  const A = cosP * (lonRad - lonOrigin);
+
+  const e4 = WGS84_E2 * WGS84_E2;
+  const e6 = e4 * WGS84_E2;
+  const M =
+    WGS84_A *
+    ((1 - WGS84_E2 / 4 - (3 * e4) / 64 - (5 * e6) / 256) * latRad -
+      ((3 * WGS84_E2) / 8 + (3 * e4) / 32 + (45 * e6) / 1024) * Math.sin(2 * latRad) +
+      ((15 * e4) / 256 + (45 * e6) / 1024) * Math.sin(4 * latRad) -
+      ((35 * e6) / 3072) * Math.sin(6 * latRad));
+
+  const A2 = A * A;
+  const A3 = A2 * A;
+  const A4 = A3 * A;
+  const A5 = A4 * A;
+  const A6 = A5 * A;
+
+  const easting =
+    UTM_K0 *
+      N *
+      (A +
+        ((1 - T + C) * A3) / 6 +
+        ((5 - 18 * T + T * T + 72 * C - 58 * WGS84_EP2) * A5) / 120) +
+    500000.0;
+
+  let northing =
+    UTM_K0 *
+    (M +
+      N *
+        tanP *
+        (A2 / 2 +
+          ((5 - T + 9 * C + 4 * C * C) * A4) / 24 +
+          ((61 - 58 * T + T * T + 600 * C - 330 * WGS84_EP2) * A6) / 720));
+  if (!northern) {
+    northing += 10000000.0;
+  }
+
+  return [easting, northing];
+}
+
+export function projectToWgs84(x: number, y: number, crs: string): [number, number] | null {
+  const norm = crs.trim().toUpperCase();
+  if (!norm || norm === "EPSG:4326" || norm === "CRS:84" || norm === "4326") {
+    return [x, y];
+  }
+  if (norm === "EPSG:3857" || norm === "3857" || norm === "EPSG:900913") {
+    return mercatorToLonLat(x, y);
+  }
+  const utm = parseUtmEpsg(norm);
+  if (utm) {
+    return utmToLonLat(x, y, utm.zone, utm.northern);
+  }
+  return null;
+}
+
+export function projectFromWgs84(lon: number, lat: number, crs: string): [number, number] | null {
+  const norm = crs.trim().toUpperCase();
+  if (!norm || norm === "EPSG:4326" || norm === "CRS:84" || norm === "4326") {
+    return [lon, lat];
+  }
+  if (norm === "EPSG:3857" || norm === "3857" || norm === "EPSG:900913") {
+    return lonLatToMercator(lon, lat);
+  }
+  const utm = parseUtmEpsg(norm);
+  if (utm) {
+    return lonLatToUtm(lon, lat, utm.zone, utm.northern);
+  }
+  return null;
+}
+
 export function tileXYZToBbox4326(z: number, x: number, y: number): BBox {
   const n = Math.pow(2, z);
   const minLon = (x / n) * 360 - 180;

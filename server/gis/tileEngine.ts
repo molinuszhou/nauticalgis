@@ -13,6 +13,7 @@ import {
 import type { S52RenderOptions } from "../../shared/nautical";
 import { getDb } from "../db";
 import { readMbtilesTile } from "./parsers";
+import { renderGeoTiffFileToPng } from "./geotiffRenderer";
 import {
   bboxesIntersect,
   enumerateTilesForBbox,
@@ -273,6 +274,29 @@ export async function getOrRenderTile(params: {
       return {
         buffer: nativeTile.buffer,
         contentType: nativeTile.contentType,
+        cacheHit: false,
+        renderMs: Math.max(1, Date.now() - start),
+      };
+    }
+  }
+
+  // 3b. If dataset is uploaded GeoTIFF with a local raster file, decode & render real pixels
+  if (dataset.format === "GeoTIFF" && dataset.localFilePath) {
+    const tileBboxForTiff =
+      scheme === "EPSG:3857" ? tileXYZToBbox4326(z, x, y) : tile4326ToBbox(z, x, y);
+    const tiffPng = renderGeoTiffFileToPng(dataset.localFilePath, {
+      bbox4326: tileBboxForTiff,
+      width: service.tileSize || 256,
+      height: service.tileSize || 256,
+      crs: scheme,
+      transparent: true,
+      options,
+    });
+    if (tiffPng) {
+      setMemTile(memKey, tiffPng, "image/png");
+      return {
+        buffer: tiffPng,
+        contentType: "image/png",
         cacheHit: false,
         renderMs: Math.max(1, Date.now() - start),
       };
