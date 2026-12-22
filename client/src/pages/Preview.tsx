@@ -60,7 +60,10 @@ export default function Preview() {
   const [opacity, setOpacity] = useState(0.92);
   const [palette, setPalette] = useState<S52Palette>("day");
   const [safetyContour, setSafetyContour] = useState(10);
+  const [showSoundings, setShowSoundings] = useState(true);
+  const [showLabels, setShowLabels] = useState(true);
   const [showGrid, setShowGrid] = useState(false);
+  const [legendOpen, setLegendOpen] = useState(false);
   const [showWfsOverlay, setShowWfsOverlay] = useState(false);
   const [wfsTruncatedInfo, setWfsTruncatedInfo] = useState<{
     returned: number;
@@ -140,7 +143,18 @@ export default function Preview() {
     }
     setPalette(activeService.s52Palette);
     setSafetyContour(activeService.safetyContour);
+    setShowSoundings(activeService.showSoundings);
+    setShowLabels(activeService.showLabels);
     setRightPalette(activeService.s52Palette === "night" ? "day" : "night");
+    setBaseMap(prev => {
+      if ((activeService.s52Palette === "dusk" || activeService.s52Palette === "night") && prev === "esri-ocean") {
+        return "esri-dark";
+      }
+      if (activeService.s52Palette === "day" && prev === "esri-dark") {
+        return "esri-ocean";
+      }
+      return prev;
+    });
     setApiKeyDraft("");
     setAppliedApiKey("");
     setFeatureInfo(null);
@@ -287,11 +301,22 @@ export default function Preview() {
     }
   }, [baseMap]);
 
+  const handlePaletteSelect = (next: S52Palette) => {
+    setPalette(next);
+    if ((next === "dusk" || next === "night") && baseMap === "esri-ocean") {
+      setBaseMap("esri-dark");
+    } else if (next === "day" && baseMap === "esri-dark") {
+      setBaseMap("esri-ocean");
+    }
+  };
+
   const createChartLayer = (
     svcCode: string,
     proto: PreviewProtocol,
     pal: S52Palette,
     sc: number,
+    soundings: boolean,
+    labels: boolean,
     grid: boolean,
     op: number,
     zIndex: number,
@@ -299,7 +324,7 @@ export default function Preview() {
   ): L.TileLayer => {
     const trimmedKey = apiKey.trim();
     const keyAmp = trimmedKey ? `&api_key=${encodeURIComponent(trimmedKey)}` : "";
-    const querySuffix = `?style=${pal}&safety_contour=${sc}&grid=${grid ? "1" : "0"}${keyAmp}`;
+    const querySuffix = `?style=${pal}&safety_contour=${sc}&soundings=${soundings ? "1" : "0"}&labels=${labels ? "1" : "0"}&grid=${grid ? "1" : "0"}${keyAmp}`;
     if (proto === "WMS") {
       return L.tileLayer.wms(`/api/gis/wms/${svcCode}`, {
         layers: svcCode,
@@ -311,6 +336,8 @@ export default function Preview() {
         zIndex,
         ...({
           safety_contour: String(sc),
+          soundings: soundings ? "1" : "0",
+          labels: labels ? "1" : "0",
           grid: grid ? "1" : "0",
           ...(trimmedKey ? { api_key: trimmedKey } : {}),
         } as Record<string, string>),
@@ -352,6 +379,8 @@ export default function Preview() {
       protocol,
       palette,
       safetyContour,
+      showSoundings,
+      showLabels,
       showGrid,
       opacityRef.current,
       10,
@@ -365,6 +394,8 @@ export default function Preview() {
     protocolAvailability,
     palette,
     safetyContour,
+    showSoundings,
+    showLabels,
     showGrid,
     appliedApiKey,
   ]);
@@ -402,6 +433,8 @@ export default function Preview() {
       rightProto,
       rightPalette,
       safetyContour,
+      showSoundings,
+      showLabels,
       showGrid,
       opacityRef.current,
       20,
@@ -422,6 +455,8 @@ export default function Preview() {
     activeService?.enableXyz,
     activeService?.enableWmts,
     safetyContour,
+    showSoundings,
+    showLabels,
     showGrid,
     appliedApiKey,
     applySwipeClip,
@@ -492,18 +527,32 @@ export default function Preview() {
             return { color: "#38bdf8", weight: 1.2, fillOpacity: 0.04 };
           },
           pointToLayer: (feature, latlng) => {
-            const code = feature?.properties?.layerCode;
+            const p = (feature?.properties || {}) as Record<string, unknown>;
+            const code = p.layerCode;
+            const colToken = String(p.COLOUR ?? "").split(",")[0]?.trim().toLowerCase();
+            const aidColor =
+              colToken === "3" || colToken === "red"
+                ? "#ef4444"
+                : colToken === "4" || colToken === "green"
+                  ? "#22c55e"
+                  : code === "BCNLAT"
+                    ? "#f97316"
+                    : "#22c55e";
             const color =
               code === "LIGHTS"
-                ? "#fbbf24"
+                ? colToken === "3" || colToken === "red"
+                  ? "#ef4444"
+                  : colToken === "4" || colToken === "green"
+                    ? "#22c55e"
+                    : "#fbbf24"
                 : code === "WRECKS"
                   ? "#ef4444"
                   : code === "NAVWNG"
                     ? "#f59e0b"
                     : code === "CURRNT"
                       ? "#22d3ee"
-                      : code === "BOYLAT"
-                        ? "#22c55e"
+                      : code === "BOYLAT" || code === "BCNLAT"
+                        ? aidColor
                         : "#38bdf8";
             return L.circleMarker(latlng, {
               radius: code === "SOUNDG" ? 3 : 5,
@@ -799,7 +848,7 @@ export default function Preview() {
               <button
                 key={val}
                 type="button"
-                onClick={() => setPalette(val)}
+                onClick={() => handlePaletteSelect(val)}
                 className={`py-1.5 rounded-md text-xs border transition-colors ${
                   palette === val
                     ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 font-medium"
@@ -857,6 +906,16 @@ export default function Preview() {
               <SelectItem value="none">纯海图视图（无底图）</SelectItem>
             </SelectContent>
           </Select>
+        </div>
+
+        <div className="flex items-center justify-between text-xs">
+          <span className="text-muted-foreground">显示水深注记点 (SOUNDG)</span>
+          <Switch checked={showSoundings} onCheckedChange={setShowSoundings} />
+        </div>
+
+        <div className="flex items-center justify-between text-xs">
+          <span className="text-muted-foreground">显示灯质与航标标注</span>
+          <Switch checked={showLabels} onCheckedChange={setShowLabels} />
         </div>
 
         <div className="flex items-center justify-between text-xs">
@@ -939,7 +998,20 @@ export default function Preview() {
 
         {/* Main Map Canvas (isolated stacking context so Leaflet z-index stays contained) */}
         <div ref={canvasWrapRef} className="flex-1 relative min-h-[540px] isolate">
-          <div ref={mapContainerRef} className="w-full h-full" />
+          <div
+            ref={mapContainerRef}
+            className="w-full h-full transition-colors duration-200"
+            style={{
+              backgroundColor:
+                baseMap === "none"
+                  ? palette === "day"
+                    ? "#f5fbff"
+                    : palette === "dusk"
+                      ? "#0b1e2e"
+                      : "#040b14"
+                  : undefined,
+            }}
+          />
 
           {/* Split-Screen Draggable Divider Overlay (Pointer Events + Keyboard Slider) */}
           {swipeEnabled && (
@@ -1074,6 +1146,99 @@ export default function Preview() {
               </div>
             </div>
           )}
+
+          {/* Collapsible S-52 Dynamic Legend */}
+          <div className="absolute bottom-10 right-3 z-[450] flex flex-col items-end gap-1.5">
+            {legendOpen && (
+              <div className="w-56 rounded-xl bg-card/92 backdrop-blur border border-border shadow-xl p-3 text-[11px] space-y-2.5">
+                <div className="flex items-center justify-between border-b border-border/70 pb-1.5">
+                  <span className="font-semibold text-foreground">
+                    S-52 图例 ({palette.toUpperCase()})
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="收起图例"
+                    onClick={() => setLegendOpen(false)}
+                    className="p-0.5 rounded hover:bg-secondary text-muted-foreground"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+                <div className="space-y-1">
+                  {[
+                    {
+                      label: "陆地 (LNDARE)",
+                      color: palette === "day" ? "#e3d49e" : palette === "dusk" ? "#544a35" : "#242016",
+                    },
+                    {
+                      label: "干出滩 (DEPIT <0m)",
+                      color: palette === "day" ? "#a3cfa0" : palette === "dusk" ? "#35533e" : "#1b3022",
+                    },
+                    {
+                      label: "极浅水 (Very Shallow)",
+                      color: palette === "day" ? "#6ab6e6" : palette === "dusk" ? "#215880" : "#123452",
+                    },
+                    {
+                      label: `浅水 (<${safetyContour}m)`,
+                      color: palette === "day" ? "#9cd0f0" : palette === "dusk" ? "#184161" : "#0c2338",
+                    },
+                    {
+                      label: "深水 (Deep Water)",
+                      color: palette === "day" ? "#f5fbff" : palette === "dusk" ? "#0b1e2e" : "#040b14",
+                    },
+                  ].map(item => (
+                    <div key={item.label} className="flex items-center gap-2">
+                      <span
+                        className="w-4 h-2.5 rounded-[2px] border border-slate-500/40 shrink-0"
+                        style={{ backgroundColor: item.color }}
+                      />
+                      <span className="text-muted-foreground truncate">{item.label}</span>
+                    </div>
+                  ))}
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <span
+                      className="w-4 h-0.5 shrink-0"
+                      style={{
+                        backgroundColor:
+                          palette === "day" ? "#092c4d" : palette === "dusk" ? "#38bdf8" : "#0ea5e9",
+                      }}
+                    />
+                    <span className="text-muted-foreground">安全等深线 ({safetyContour}m)</span>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 pt-1.5 border-t border-border/70 text-[10px] text-muted-foreground">
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-full bg-red-500 shrink-0" />
+                    <span>左舷标 / 红灯</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" />
+                    <span>右舷标 / 绿灯</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-full bg-amber-500 shrink-0" />
+                    <span>S-124 警告</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-full border border-emerald-400 bg-emerald-500/20 shrink-0" />
+                    <span>S-122 MPA</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 col-span-2">
+                    <span className="w-2.5 h-0.5 bg-sky-400 shrink-0" />
+                    <span>S-111 表层海流（蓝&lt;1.5 / 黄1.5+ / 红2.5+ kn）</span>
+                  </div>
+                </div>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => setLegendOpen(v => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-card/90 backdrop-blur border border-border px-2.5 py-1 text-[11px] font-medium shadow-lg hover:border-cyan-400/60 transition-colors"
+            >
+              <Layers className="w-3.5 h-3.5 text-cyan-400" />
+              S-52 图例
+            </button>
+          </div>
 
           {/* Bottom Maritime Telemetry Status Bar */}
           <div className="absolute bottom-3 left-3 z-[450] flex flex-wrap items-center gap-3 rounded-lg bg-card/90 backdrop-blur border border-border px-3 py-1.5 text-[11px] font-mono shadow-lg tabular-nums">

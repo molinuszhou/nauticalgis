@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import h5wasm from "h5wasm";
 import JSZip from "jszip";
@@ -26,7 +28,12 @@ import {
   tileXYZToBbox4326,
   tmsYToXyzY,
 } from "./gis/projections";
-import { renderChartPng, renderChartPngAsync } from "./gis/s52Renderer";
+import {
+  formatLightCharacteristic,
+  renderChartPng,
+  renderChartPngAsync,
+  renderChartSvg,
+} from "./gis/s52Renderer";
 import {
   parseS100ExchangeSetZip,
   parseS100GmlBuffer,
@@ -281,6 +288,229 @@ describe("S-52 Server-Side PNG Tile Renderer", () => {
       expect(asyncPng[0]).toBe(0x89);
       expect(asyncPng.length).toBeGreaterThan(200);
     }
+  });
+
+  it("omits artificial datasetBbox rect on transparent renders, preserves polygon holes with evenodd, and colors intertidal DEPIT", () => {
+    const depFeatures = [
+      {
+        id: 1,
+        datasetId: 1,
+        layerCode: "DEPARE",
+        featureUid: "DEP_HOLE",
+        name: "Deep Water With Hole",
+        geometryType: "Polygon" as const,
+        geometry: {
+          type: "Polygon" as const,
+          coordinates: [
+            [
+              [-74.0, 40.5],
+              [-73.9, 40.5],
+              [-73.9, 40.6],
+              [-74.0, 40.6],
+              [-74.0, 40.5],
+            ],
+            [
+              [-73.96, 40.54],
+              [-73.94, 40.54],
+              [-73.94, 40.56],
+              [-73.96, 40.56],
+              [-73.96, 40.54],
+            ],
+          ],
+        },
+        properties: { DRVAL1: 5, DRVAL2: 10 },
+        minLon: -74.0,
+        minLat: 40.5,
+        maxLon: -73.9,
+        maxLat: 40.6,
+      },
+      {
+        id: 2,
+        datasetId: 1,
+        layerCode: "DEPARE",
+        featureUid: "DEP_INTERTIDAL",
+        name: "Drying Flat",
+        geometryType: "Polygon" as const,
+        geometry: {
+          type: "Polygon" as const,
+          coordinates: [
+            [
+              [-73.99, 40.51],
+              [-73.97, 40.51],
+              [-73.97, 40.53],
+              [-73.99, 40.53],
+              [-73.99, 40.51],
+            ],
+          ],
+        },
+        properties: { DRVAL1: -1.6, DRVAL2: 0 },
+        minLon: -73.99,
+        minLat: 40.51,
+        maxLon: -73.97,
+        maxLat: 40.53,
+      },
+    ];
+
+    const svg = renderChartSvg({
+      bbox4326: [-74.02, 40.48, -73.88, 40.62],
+      width: 512,
+      height: 512,
+      crs: "EPSG:3857",
+      transparent: true,
+      datasetBbox: [-74.0, 40.5, -73.9, 40.6],
+      features: depFeatures,
+      options: {
+        palette: "day",
+        safetyContour: 10,
+        shallowContour: 5,
+        deepContour: 20,
+        showSoundings: true,
+        showLabels: true,
+        showGrid: false,
+        enabledLayers: ALL_S57_LAYER_CODES,
+      },
+      zoomHint: 12,
+    });
+
+    // Must not draw a rectangular datasetBbox sticker in transparent mode
+    expect(svg).not.toMatch(/<rect x=/);
+    // Must preserve holes using fill-rule="evenodd" and paint intertidal green (#a3cfa0)
+    expect(svg).toContain('fill-rule="evenodd"');
+    expect(svg).toContain('fill="#a3cfa0"');
+  });
+
+  it("renders real NOAA NY Harbor ENC with decoded S-57 lights, buoys, BCNLAT beacons, and wreck depths", async () => {
+    const geoPath = path.resolve(process.cwd(), "test-data/NOAA_ENC_NYHarbor_MultiLayer.geojson");
+    const parsed = parseGeoJsonBuffer(fs.readFileSync(geoPath), "NOAA_ENC_NYHarbor_MultiLayer.geojson");
+    const features = parsed.features.map((f, i) => ({
+      id: i + 1,
+      datasetId: 1,
+      ...f,
+    }));
+
+    expect(formatLightCharacteristic({ LITCHR: 2, SIGGRP: "(2+1)", COLOUR: "4", SIGPER: 6 })).toBe(
+      "Fl(2+1) G 6s"
+    );
+    expect(formatLightCharacteristic({ LITCHR: 1, COLOUR: "1" })).toBe("F W");
+    expect(formatLightCharacteristic({ LITCHR: 4, SIGGRP: "(1)", COLOUR: "3", SIGPER: 1 })).toBe(
+      "Q R 1s"
+    );
+
+    const legacy16Layers = ALL_S57_LAYER_CODES.filter(c => c !== "BCNLAT");
+    expect(legacy16Layers).toHaveLength(16);
+
+    for (const enabledLayers of [legacy16Layers, ALL_S57_LAYER_CODES]) {
+      const req = {
+        bbox4326: parsed.bbox,
+        width: 800,
+        height: 600,
+        crs: "EPSG:3857" as const,
+        transparent: true,
+        datasetBbox: parsed.bbox,
+        features,
+        options: {
+          palette: "day" as const,
+          safetyContour: 10,
+          shallowContour: 5,
+          deepContour: 20,
+          showSoundings: true,
+          showLabels: true,
+          showGrid: false,
+          enabledLayers,
+        },
+        zoomHint: 13,
+      };
+      const svg = renderChartSvg(req);
+      // Both port red and starboard green buoys decoded from numeric COLOUR codes
+      expect(svg).toContain("#dc2626");
+      expect(svg).toContain("#16a34a");
+      // Lights must not all collapse to magenta
+      expect(svg).not.toContain('fill="#c026d3" fill-opacity="0.86"');
+      // Formatted light characteristics instead of raw numeric LITCHR
+      expect(svg).toMatch(/>(?:F|Fl|Q|Iso)[^<]*</);
+      // BCNLAT fixed beacon base bar rendered even under legacy 16-layer list
+      expect(svg).toContain('<line x1="-4.5" y1="2" x2="4.5" y2="2"');
+      // WRECKS danger oval rendered
+      expect(svg).toContain('rx="10" ry="7"');
+      // Valid PNG rasterization
+      const png = await renderChartPngAsync(req);
+      expect(png[0]).toBe(0x89);
+      expect(png.length).toBeGreaterThan(2000);
+    }
+  });
+
+  it("renders real BSH S-122 MPA and S-111 surface current exchange sets as transparent PNGs", async () => {
+    const mpaPath = path.resolve(process.cwd(), "test-data/BSH_S122_MPA.zip");
+    const mpaParsed = await parseS100ExchangeSetZip(fs.readFileSync(mpaPath), "BSH_S122_MPA.zip");
+    const mpaPng = await renderChartPngAsync({
+      bbox4326: mpaParsed.bbox,
+      width: 600,
+      height: 450,
+      crs: "EPSG:3857",
+      transparent: true,
+      datasetBbox: mpaParsed.bbox,
+      features: mpaParsed.features.map((f, i) => ({ id: i + 1, datasetId: 2, ...f })),
+      options: {
+        palette: "day",
+        safetyContour: 10,
+        shallowContour: 5,
+        deepContour: 20,
+        showSoundings: true,
+        showLabels: true,
+        showGrid: false,
+        enabledLayers: ALL_S57_LAYER_CODES,
+      },
+      zoomHint: 8,
+    });
+    expect(mpaPng[0]).toBe(0x89);
+    expect(mpaPng.length).toBeGreaterThan(500);
+
+    const curPath = path.resolve(process.cwd(), "test-data/BSH_S111_DE.zip");
+    const curParsed = await parseS100ExchangeSetZip(fs.readFileSync(curPath), "BSH_S111_DE.zip");
+    const curSvg = renderChartSvg({
+      bbox4326: curParsed.bbox,
+      width: 600,
+      height: 450,
+      crs: "EPSG:3857",
+      transparent: true,
+      datasetBbox: curParsed.bbox,
+      features: curParsed.features.map((f, i) => ({ id: i + 1, datasetId: 3, ...f })),
+      options: {
+        palette: "night",
+        safetyContour: 10,
+        shallowContour: 5,
+        deepContour: 20,
+        showSoundings: true,
+        showLabels: true,
+        showGrid: false,
+        enabledLayers: ALL_S57_LAYER_CODES,
+      },
+      zoomHint: 10,
+    });
+    expect(curSvg).toContain("<polygon points=");
+    expect(curSvg).not.toMatch(/<rect x=/);
+    const curPng = await renderChartPngAsync({
+      bbox4326: curParsed.bbox,
+      width: 600,
+      height: 450,
+      crs: "EPSG:3857",
+      transparent: true,
+      datasetBbox: curParsed.bbox,
+      features: curParsed.features.map((f, i) => ({ id: i + 1, datasetId: 3, ...f })),
+      options: {
+        palette: "night",
+        safetyContour: 10,
+        shallowContour: 5,
+        deepContour: 20,
+        showSoundings: true,
+        showLabels: true,
+        showGrid: false,
+        enabledLayers: ALL_S57_LAYER_CODES,
+      },
+      zoomHint: 10,
+    });
+    expect(curPng[0]).toBe(0x89);
+    expect(curPng.length).toBeGreaterThan(500);
   });
 });
 

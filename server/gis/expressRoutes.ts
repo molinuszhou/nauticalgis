@@ -672,11 +672,26 @@ export function registerGisRoutes(app: Express) {
         ];
 
         const renderOptions = buildRenderOptions(service, parseStyleOverridesFromQuery(req));
-        const visibleFeatures = bboxesIntersect(bbox4326, dsBbox)
+        const padLon = Math.max(0.002, (bbox4326[2] - bbox4326[0]) * 0.2);
+        const padLat = Math.max(0.002, (bbox4326[3] - bbox4326[1]) * 0.2);
+        const paddedBbox: BBox = [
+          Math.max(-180, bbox4326[0] - padLon),
+          Math.max(-90, bbox4326[1] - padLat),
+          Math.min(180, bbox4326[2] + padLon),
+          Math.min(90, bbox4326[3] + padLat),
+        ];
+        const queryLayers =
+          renderOptions.enabledLayers.length === 16 &&
+          renderOptions.enabledLayers.includes("BOYLAT") &&
+          renderOptions.enabledLayers.includes("LIGHTS") &&
+          !renderOptions.enabledLayers.includes("BCNLAT")
+            ? [...renderOptions.enabledLayers, "BCNLAT"]
+            : renderOptions.enabledLayers;
+        const visibleFeatures = bboxesIntersect(paddedBbox, dsBbox)
           ? dataset.featureCount > 2500
-            ? await queryDatasetFeaturesInBbox(dataset.id, bbox4326, renderOptions.enabledLayers)
+            ? await queryDatasetFeaturesInBbox(dataset.id, paddedBbox, queryLayers)
             : (await loadDatasetFeatures(dataset.id)).filter(f =>
-                bboxesIntersect([f.minLon, f.minLat, f.maxLon, f.maxLat], bbox4326)
+                bboxesIntersect([f.minLon, f.minLat, f.maxLon, f.maxLat], paddedBbox)
               )
           : [];
 

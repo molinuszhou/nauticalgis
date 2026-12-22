@@ -437,7 +437,13 @@ export default function Services() {
 
               <CardContent className="space-y-5">
                 {/* Live Server Rendered WMS Preview */}
-                <div className="rounded-xl border border-border bg-[#040c16] overflow-hidden relative">
+                <div
+                  className="rounded-xl border border-border overflow-hidden relative transition-colors"
+                  style={{
+                    backgroundColor:
+                      palette === "day" ? "#e6f2fa" : palette === "dusk" ? "#0b1e2e" : "#040c16",
+                  }}
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-secondary/70 border-b border-border text-[11px] font-mono text-muted-foreground">
                     <span>
                       LIVE WMS GetMap · STYLE={palette.toUpperCase()} · SAFETY_CONTOUR={safetyContour}m

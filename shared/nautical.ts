@@ -99,6 +99,14 @@ export const S57_LAYERS: S57LayerDef[] = [
     description: "IALA A区左红右绿侧面浮标与安全水域标",
   },
   {
+    code: "BCNLAT",
+    nameZh: "航道侧标立标",
+    nameEn: "Lateral Beacon",
+    category: "aids",
+    defaultVisible: true,
+    description: "固定式侧面立标、桩标与港口导标结构",
+  },
+  {
     code: "WRECKS",
     nameZh: "沉船与碍航物",
     nameEn: "Wrecks & Obstructions",
@@ -169,17 +177,17 @@ export const S52_PALETTE_LABELS: Record<
   day: {
     zh: "日间模式 (S-52 Day)",
     desc: "高亮度航海图配色，适合白天驾驶台及日常分析",
-    swatch: ["#d8c593", "#8ecae6", "#bde0fe", "#ffffff", "#d946ef"],
+    swatch: ["#e3d49e", "#a3cfa0", "#6ab6e6", "#d3ecfa", "#f5fbff"],
   },
   dusk: {
     zh: "黄昏模式 (S-52 Dusk)",
     desc: "低眩光暮色配色，降低傍晚及弱光环境视疲劳",
-    swatch: ["#594e36", "#1d4e6b", "#13354c", "#0c2233", "#c084fc"],
+    swatch: ["#544a35", "#35533e", "#215880", "#112d44", "#0b1e2e"],
   },
   night: {
     zh: "夜间模式 (S-52 Night)",
     desc: "暗黑夜航护眼配色，保留红绿助航灯标高对比度",
-    swatch: ["#232018", "#0c2233", "#071624", "#040d16", "#a855f7"],
+    swatch: ["#242016", "#1b3022", "#123452", "#071524", "#040b14"],
   },
 };
 
